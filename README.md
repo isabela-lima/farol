@@ -1,9 +1,19 @@
 # Farol
 
-*Avisos do GitLab na bandeja do Windows.* A luz do farol mostra o estado: verde em dia, âmbar rodando, vermelho com falha, cinza sem conexão.
-
 Avisos do GitLab no Windows, sem e-mail e sem webhook: toast + ícone na bandeja + painel.
 Funciona só com um token pessoal de **leitura** (`read_api`); não precisa de permissão de Maintainer.
+
+![Painel do Farol com pendências e pipelines](docs/painel.png)
+
+A luz do farol mostra o estado:
+
+![Ícones: em dia, rodando, falhou e sem conexão](docs/estados.png)
+
+Sem nada pendente:
+
+![Painel sem pendências](docs/sem-pendencias.png)
+
+<sub>Imagens com dados fictícios.</sub>
 
 ## O que avisa
 - Pipeline do seu MR / branch falhou, recuperou ou rodando (com barra de progresso e estimativa), incluindo o pipeline de **deploy** depois do merge do seu MR.
@@ -27,6 +37,9 @@ Funciona só com um token pessoal de **leitura** (`read_api`); não precisa de p
 3. O ícone aparece na bandeja. Clique para abrir o painel; botão direito para o menu.
 
 O instalador pergunta o endereço do seu GitLab e guarda em `config.json`.
+
+## Instalar com um agente de IA
+Peça ao seu agente (Claude Code, por exemplo): "Instale o Farol de https://github.com/isabela-lima/farol no meu Windows seguindo o AGENTS.md. Não peça meu token."
 
 ## Ajustes (opcional)
 Crie `config.json` ao lado do script com só o que quiser mudar:
