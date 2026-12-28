@@ -54,7 +54,7 @@ Reinicie: `Stop-ScheduledTask 'GitLab Notify'; Start-ScheduledTask 'GitLab Notif
 - Teste de toasts: `pwsh -File .\gitlab-notify.ps1 -Teste`.
 
 ## Remover
-`pwsh -File .\desinstalar.ps1` e revogue o token no GitLab.
+`pwsh -File .\desinstalar.ps1`. Para apagar também o `GITLAB_TOKEN`, use `-RemoverToken` e revogue o token no GitLab.
 
 ## Licença
 MIT. Veja [LICENSE](LICENSE).

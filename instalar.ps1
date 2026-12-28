@@ -17,7 +17,8 @@ $gitlab = if ($env:GITLAB_URL) { $env:GITLAB_URL } elseif ($conf.Base) { $conf.B
 $gitlab = $gitlab.Trim().TrimEnd('/')
 if ($gitlab -notmatch '^https://') { Write-Host 'Informe o endereço começando com https://'; exit 1 }
 $conf.Base = "$gitlab/api/v4"; $conf | ConvertTo-Json | Set-Content $arqCfg -Encoding UTF8
-if (-not [Environment]::GetEnvironmentVariable('GITLAB_TOKEN', 'User')) {
+$tokenNovo = -not [Environment]::GetEnvironmentVariable('GITLAB_TOKEN', 'User')
+if ($tokenNovo) {
   Write-Host "`nCrie um token pessoal em: $gitlab/-/user_settings/personal_access_tokens"
   Write-Host 'Escopo necessário: read_api (somente leitura). Cole abaixo (a digitação fica oculta):'
   $sec = Read-Host 'Token' -AsSecureString
@@ -27,7 +28,12 @@ if (-not [Environment]::GetEnvironmentVariable('GITLAB_TOKEN', 'User')) {
 }
 $env:GITLAB_TOKEN = [Environment]::GetEnvironmentVariable('GITLAB_TOKEN', 'User')
 try { $u = Invoke-RestMethod "$gitlab/api/v4/user" -Headers @{ 'PRIVATE-TOKEN' = $env:GITLAB_TOKEN } -TimeoutSec 20; Write-Host "Token ok. Usuário: $($u.username)" }
-catch { Write-Host "Token inválido ou GitLab inacessível: $($_.Exception.Message)"; [Environment]::SetEnvironmentVariable('GITLAB_TOKEN', $null, 'User'); exit 1 }
+catch {
+  Write-Host "Token inválido ou GitLab inacessível: $($_.Exception.Message)"
+  # só descarta o token digitado agora e recusado pelo GitLab; falha de rede ou token que já existia não apaga nada
+  if ($tokenNovo -and [int]$_.Exception.Response.StatusCode -eq 401) { [Environment]::SetEnvironmentVariable('GITLAB_TOKEN', $null, 'User') }
+  exit 1
+}
 
 # arquivos vindos de zip baixado ficam marcados como "da internet" e seriam bloqueados
 Get-ChildItem $dir -Filter *.ps1 | Unblock-File
