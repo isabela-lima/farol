@@ -1,0 +1,6 @@
+config.json
+estado.json
+monitorar.json
+logos/
+*.log
+*.old
