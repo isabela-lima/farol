@@ -820,6 +820,8 @@ function Pintar-Abas($ctl, $e) {
   }
   $script:AbaRects = $rects; $total = $x + $script:AbaOff
   $script:AbaOverflow = $total -gt ($ctl.Width - 4)
+  $max = if ($script:AbaOverflow) { [Math]::Max(0, $total - ($ctl.Width - 44)) } else { 0 }
+  if ($script:AbaOff -gt $max) { $script:AbaOff = $max; $g.Clear($Tema.Head); Pintar-Abas $ctl $e; return }
   if ($script:AbaOverflow) {
     $max = [Math]::Max(0, $total - ($ctl.Width - 44)); if ($script:AbaOff -gt $max) { $script:AbaOff = $max }
     $g.FillRectangle([Drawing.SolidBrush]::new($Tema.Head), $ctl.Width - 40, 0, 40, $ctl.Height)
