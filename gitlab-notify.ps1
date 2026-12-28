@@ -389,22 +389,6 @@ function Log($m) {
   $l = "$(Get-Date -f 's') $m"; try { Write-Host $l } catch {}
   try { if ((Test-Path $Cfg.Log) -and (Get-Item $Cfg.Log).Length -gt 1MB) { Move-Item $Cfg.Log "$($Cfg.Log).old" -Force }; Add-Content $Cfg.Log $l } catch {}
 }
-function Desenha($cor, $texto, $tam = 32, $quad = $false) {
-  $bmp = [Drawing.Bitmap]::new($tam, $tam); $g = [Drawing.Graphics]::FromImage($bmp)
-  $g.SmoothingMode = 'AntiAlias'; $g.TextRenderingHint = 'AntiAliasGridFit'; $g.Clear([Drawing.Color]::Transparent)
-  $br = [Drawing.SolidBrush]::new([Drawing.ColorTranslator]::FromHtml($cor))
-  if ($quad) {
-    $d = [int]($tam * 0.44); $w = $tam - 1; $gp = [Drawing.Drawing2D.GraphicsPath]::new()
-    $gp.AddArc(0, 0, $d, $d, 180, 90); $gp.AddArc($w - $d, 0, $d, $d, 270, 90); $gp.AddArc($w - $d, $w - $d, $d, $d, 0, 90); $gp.AddArc(0, $w - $d, $d, $d, 90, 90); $gp.CloseFigure(); $g.FillPath($br, $gp)
-  } else { $g.FillEllipse($br, 1, 1, $tam - 2, $tam - 2) }
-  if ($texto) {
-    $px = if ($texto.Length -gt 1) { $tam * 0.44 } else { $tam * 0.58 }
-    $f = [Drawing.Font]::new('Segoe UI Symbol', [single]$px, [Drawing.FontStyle]::Bold, [Drawing.GraphicsUnit]::Pixel)
-    $sf = [Drawing.StringFormat]::new(); $sf.Alignment = 'Center'; $sf.LineAlignment = 'Center'
-    $g.DrawString($texto, $f, [Drawing.Brushes]::White, [Drawing.RectangleF]::new(0, 1, $tam, $tam), $sf)
-  }
-  $g.Dispose(); $bmp
-}
 # ---- marca: farol (desenhado numa grade de 64)
 function Farol($fundo, $luz, $tam = 32) {
   $bmp = [Drawing.Bitmap]::new($tam, $tam); $g = [Drawing.Graphics]::FromImage($bmp)
@@ -481,7 +465,7 @@ if ($env:FAROL_TAREFA -and -not $Janela) { exit 0 }   # tarefa parada durante a 
 try { $livre = $mutex.WaitOne(60000) } catch [Threading.AbandonedMutexException] { $livre = $true }
 if (-not $livre) { Write-Host 'Já existe uma instância rodando.'; exit }
 
-Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing, System.Drawing.Primitives, System.ComponentModel.Primitives, System.Runtime, System.Collections -TypeDefinition @"
+Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing, System.Drawing.Common, System.Drawing.Primitives, System.ComponentModel.Primitives, System.Runtime, System.Collections -TypeDefinition @"
 using System; using System.Drawing; using System.Runtime.InteropServices; using System.Windows.Forms;
 public class GlCores : ProfessionalColorTable {
   public bool Dark = false;
@@ -499,6 +483,22 @@ public class GlCores : ProfessionalColorTable {
   public override Color MenuBorder { get { return Bd; } }
   public override Color SeparatorDark { get { return Bd; } }
   public override Color SeparatorLight { get { return Bd; } }
+}
+public class GlRender : ToolStripProfessionalRenderer {
+  GlCores cores;
+  public GlRender(GlCores t) : base(t) { cores = t; RoundedEdges = false; }
+  // item marcado: só o tique na cor do texto, sem o quadrado azul claro do padrão
+  protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e) {
+    Rectangle r = e.ImageRectangle;
+    e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+    using (var p = new Pen(e.Item.ForeColor, 1.8f)) e.Graphics.DrawLines(p, new Point[] {
+      new Point(r.X + 3, r.Y + r.Height / 2), new Point(r.X + r.Width / 2 - 1, r.Y + r.Height - 4), new Point(r.Right - 3, r.Y + 4) });
+  }
+  // o destaque padrão sai azul claro mesmo no tema escuro: desenha com a cor da tabela
+  protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e) {
+    if (!e.Item.Selected || !e.Item.Enabled) { base.OnRenderMenuItemBackground(e); return; }
+    using (var b = new SolidBrush(cores.MenuItemSelected)) e.Graphics.FillRectangle(b, 2, 0, e.Item.Width - 4, e.Item.Height);
+  }
 }
 public class GlLinha : Panel { public GlLinha() { this.DoubleBuffered = true; this.ResizeRedraw = true; } }
 public static class GlDwm {
@@ -519,11 +519,9 @@ public static class GlDwm {
 "@
 
 $Icones = @{}; $Pontos = @{}
-function Icone($cor, $texto) {
-  $k = "$cor|$texto"
-  if (-not $Icones.ContainsKey($k)) { $img = if ($texto -match '^\d') { Desenha $cor $texto 32 $true } else { Farol $cor '#FFFFFF' 32 }   # número quando há pendência; senão, o farol
-    $Icones[$k] = [Drawing.Icon]::FromHandle($img.GetHicon()) }
-  $Icones[$k]
+function Icone($cor) {
+  if (-not $Icones.ContainsKey($cor)) { $Icones[$cor] = [Drawing.Icon]::FromHandle((Farol $cor '#FFFFFF' 32).GetHicon()) }
+  $Icones[$cor]
 }
 function Ponto($cor) {
   if (-not $Pontos.ContainsKey($cor)) {
@@ -583,14 +581,16 @@ function Add-Acao($m, $texto, $fg, $acao) {
 }
 function Atualizar-Tray {
   $e = Estado; $semConexao = $Sh.Falhas -ge 2 -or ($Sh.Falhas -and -not $Sh.Ultima); $quieto = Silenciado
-  if ($semConexao)         { $cor = '#8A8A8A'; $txt = '!';  $tip = 'Farol: sem conexão' }
-  elseif ($e.Falhos.Count) { $cor = '#D93025'; $txt = if ($e.Falhos.Count -gt 9) { '9+' } else { "$($e.Falhos.Count)" }; $tip = $e.Resumo }
-  elseif ($e.Rodando.Count){ $cor = '#F29900'; $txt = '⟳'; $tip = $e.Resumo }
-  elseif ($e.Rev.Count -or $e.Todos.Count) { $cor = '#1A73E8'; $q = $e.Rev.Count + $e.Todos.Count; $txt = if ($q -gt 9) { '9+' } else { "$q" }; $tip = $e.Resumo }
-  elseif (@($Sh.Meus).Count) { $cor = '#8E44AD'; $q = @($Sh.Meus).Count; $txt = if ($q -gt 9) { '9+' } else { "$q" }; $tip = "Farol: $q MR(s) seu(s) aberto(s), aguardando" }
-  else                     { $cor = '#188038'; $txt = '✔'; $tip = $e.Resumo }
+  $meuAgir = @($Sh.Painel | Where-Object { $_ -and $_.Sec -eq 'acao' -and $_.Ic -in 'ok', 'chg' -and $Dispensados[$_.Key] -ne $_.Estado })
+  if ($semConexao)          { $cor = '#8A8A8A'; $tip = 'Farol: sem conexão' }
+  elseif ($e.Falhos.Count)  { $cor = '#D93025'; $tip = $e.Resumo }
+  elseif ($e.Rodando.Count) { $cor = '#F29900'; $tip = $e.Resumo }
+  elseif ($e.Rev.Count -or $e.Todos.Count) { $cor = '#1A73E8'; $tip = $e.Resumo }
+  elseif ($meuAgir.Count)   { $cor = '#1A73E8'; $tip = "Farol: $($meuAgir.Count) MR(s) seu(s) esperando você" }
+  elseif (@($Sh.Meus).Count) { $cor = '#8E44AD'; $tip = "Farol: $(@($Sh.Meus).Count) MR(s) seu(s) aberto(s), aguardando" }
+  else                      { $cor = '#188038'; $tip = $e.Resumo }
   if ($quieto) { $tip = "🔕 $tip" }
-  $ni.Icon = Icone $cor $txt
+  $ni.Icon = Icone $cor
   $ni.Text = $tip.Substring(0, [Math]::Min(63, $tip.Length))
 
   $dark = (Get-ItemPropertyValue 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' 'AppsUseLightTheme' -ErrorAction SilentlyContinue) -eq 0
@@ -598,7 +598,7 @@ function Atualizar-Tray {
   $cinza = if ($dark) { [Drawing.Color]::FromArgb(160, 160, 160) } else { [Drawing.Color]::FromArgb(110, 110, 110) }
   $tab = [GlCores]::new(); $tab.Dark = $dark
   $m = $ni.ContextMenuStrip
-  $r = [Windows.Forms.ToolStripProfessionalRenderer]::new($tab); $r.RoundedEdges = $false; $m.Renderer = $r
+  $m.Renderer = [GlRender]::new($tab)
   $m.BackColor = if ($dark) { [Drawing.Color]::FromArgb(32, 32, 32) } else { [Drawing.Color]::FromArgb(252, 252, 252) }
   $m.Font = [Drawing.Font]::new('Segoe UI', 9.5); $m.ShowImageMargin = $true; $m.ShowItemToolTips = $true
   $m.MinimumSize = [Drawing.Size]::new(400, 0); $m.Padding = [Windows.Forms.Padding]::new(0, 4, 0, 4)
@@ -639,7 +639,7 @@ function Atualizar-Tray {
 
 $ni = [Windows.Forms.NotifyIcon]::new()
 $ni.ContextMenuStrip = [Windows.Forms.ContextMenuStrip]::new()
-$ni.Icon = Icone '#8A8A8A' '…'; $ni.Text = 'Farol: iniciando...'; $ni.Visible = $true
+$ni.Icon = Icone '#8A8A8A'; $ni.Text = 'Farol: iniciando...'; $ni.Visible = $true
 $ni.add_MouseClick({ param($s, $e)
   if ($e.Button -eq 'Left') { Alternar-Painel } })
 $ni.ContextMenuStrip.add_Opened({ try { [GlDwm]::Round($ni.ContextMenuStrip.Handle) } catch {} })
@@ -736,6 +736,11 @@ function Montar-Painel {
   $rolAntes = -$lista.AutoScrollPosition.Y
   $ord = @{ fail = 0; chg = 0; ok = 1; review = 2; mr = 3; run = 4; info = 5 }
   $itens = @($Sh.Painel | Where-Object { $_ -and $Dispensados[$_.Key] -ne $_.Estado } | Where-Object { $AbaSel -eq 'todos' -or [string]$_.Proj -eq $AbaSel } | Where-Object { -not $q -or ("$($_.T) $($_.Sub)" -like "*$q*") } | Sort-Object { $ord[$_.Ic] })
+  if ($AbaSel -eq 'todos' -and @(Dados-Abas).Count -gt 2) {   # vários projetos: cada linha diz o seu (se o título já não diz)
+    $itens = @($itens | ForEach-Object {
+      if ($_.PNome -and -not ([string]$_.T).Contains([string]$_.PNome)) { $c = $_.PSObject.Copy(); $c.Sub = "$($c.PNome)  ·  $($c.Sub)"; $c } else { $_ }
+    })
+  }
   # altura total estimada -> janela do tamanho do conteúdo (com limite e rolagem)
   $tot = 0; $secs = 0
   foreach ($sec in 'acao', 'obs') { $g = @($itens | Where-Object { $_.Sec -eq $sec }); if ($g.Count) { $secs++; $tot += 24; foreach ($it in $g) { $tot += (Altura-Linha $it) } } }
