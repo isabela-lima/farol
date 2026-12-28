@@ -686,7 +686,7 @@ function Pintar-Linha($ctl, $e) {
   }
   $g.DrawLine([Drawing.Pen]::new($Tema.Line), 10, $h - 1, $w - 10, $h - 1)
 }
-$dica = [Windows.Forms.ToolTip]::new()
+$dica = [Windows.Forms.ToolTip]::new(); $LinhasAntigas = @()
 function Nova-Linha($it, $larg) {
   $alt = Altura-Linha $it $larg
   $p = [GlLinha]::new(); $p.Width = $larg; $p.Height = $alt; $p.Margin = [Windows.Forms.Padding]::new(0); $p.Tag = $it; $p.BackColor = $Tema.Bg
@@ -736,7 +736,11 @@ function Montar-Painel {
   $rolagem = ($tot + $barra.Height + $caixaBusca.Height + $abas.Height + $rodape.Height + 2) -gt $AlturaMax
   $form.Height = [int][Math]::Min($AlturaMax, [Math]::Max(90, $tot + $barra.Height + $caixaBusca.Height + $abas.Height + $rodape.Height + 2))
   $larg = $form.Width - 2 - $(if ($rolagem) { 17 } else { 0 })
-  $lista.SuspendLayout(); $lista.Controls.Clear()
+  $lista.SuspendLayout()
+  # libera os controles do redesenho anterior (os atuais ainda podem estar no meio de um clique)
+  foreach ($cx in $script:LinhasAntigas) { $cx.Dispose() }
+  $script:LinhasAntigas = @($lista.Controls); $dica.RemoveAll(); $dica.SetToolTip($btnAtualiza, 'Atualizar agora')
+  $lista.Controls.Clear()
   foreach ($sec in 'acao', 'obs') {
     $grupo = @($itens | Where-Object { $_.Sec -eq $sec }); if (-not $grupo.Count) { continue }
     $hd = [Windows.Forms.Label]::new(); $hd.Text = "  $(if ($sec -eq 'acao') { 'AÇÃO' } else { 'OBSERVANDO' })   $($grupo.Count)"
@@ -863,7 +867,9 @@ function Alternar-Painel {
   try { Montar-Painel } catch { Log "painel: $($_.Exception.Message) @ $($_.InvocationInfo.PositionMessage)" }
   try { $cl = $Tema.Line; $bd = [int]($cl.R + ($cl.G -shl 8) + ($cl.B -shl 16)); [GlDwm]::Estilo($form.Handle, ($Tema.Bg.GetBrightness() -lt 0.5), -2) } catch { Log "estilo: $($_.Exception.Message)" }
   $form.Activate()
-}$busca.add_TextChanged({ Montar-Painel })
+}
+$tBusca = [Windows.Forms.Timer]::new(); $tBusca.Interval = 250; $tBusca.add_Tick({ $tBusca.Stop(); Montar-Painel })
+$busca.add_TextChanged({ $tBusca.Stop(); $tBusca.Start() })
 $btnAtualiza.add_Click({ $Sh.Carregando = $true; $Sh.Agora = $true; Atualizar-Rodape })
 $form.add_KeyDown({ param($s, $e) if ($e.KeyCode -eq 'Escape') { Esconder-Painel } })
 function Arrastar-Painel {
