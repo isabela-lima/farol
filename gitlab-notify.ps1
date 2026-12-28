@@ -25,10 +25,6 @@ $ArqCfg = Join-Path $PSScriptRoot 'config.json'
 if (Test-Path $ArqCfg) { try { (Get-Content $ArqCfg -Raw | ConvertFrom-Json -AsHashtable).GetEnumerator() | ForEach-Object { $Cfg[$_.Key] = $_.Value } } catch { Write-Host "config.json inválido: $($_.Exception.Message)" } }
 if (-not $Cfg.Base) { Write-Host 'Endereço do GitLab não configurado. Rode instalar.ps1 (ou defina GITLAB_URL).'; exit 1 }
 if (-not $env:GITLAB_TOKEN) { Write-Host 'Defina a variável de ambiente GITLAB_TOKEN (token pessoal do GitLab com escopo read_api). Rode instalar.ps1.'; exit 1 }
-if (-not $Cfg.User) {
-  try { $Cfg.User = (Invoke-RestMethod "$($Cfg.Base)/user" -Headers @{ 'PRIVATE-TOKEN' = $env:GITLAB_TOKEN } -TimeoutSec 20).username }
-  catch { Write-Host "Token inválido ou GitLab inacessível ($($Cfg.Base)): $($_.Exception.Message)"; exit 1 }
-}
 $Raiz = $Cfg.Base -replace '/api/v4$', ''
 
 # ======================= MOTOR (roda em thread de fundo) =======================
@@ -366,7 +362,7 @@ $Motor = {
   while (-not $Sh.Parar) {
     if ($espera -le 0 -or $Sh.Agora) {
       $Sh.Agora = $false; $Sh.Carregando = $true
-      try { Ciclo $primeira; $primeira = $false; $falhas = 0; $Sh.Erro = '' }
+      try { if (-not $User) { $User = (Api '/user').username }; Ciclo $primeira; $primeira = $false; $falhas = 0; $Sh.Erro = '' }
       catch { $falhas++; $Sh.Erro = "$($_.Exception.Message)"; Log "erro ($falhas): $($_.Exception.Message)"; if ($C.Once) { $Sh.Versao++; break } }
       $Sh.Falhas = $falhas; if (-not $Sh.Erro) { $Sh.Ultima = Get-Date }; $Sh.Carregando = $false; $Sh.Versao = $Sh.Versao + 1
       if ($C.Once -and $E.n -ge 2) { break }
@@ -576,7 +572,7 @@ function Add-Acao($m, $texto, $fg, $acao) {
   $e = [Windows.Forms.ToolStripMenuItem]::new($texto); $e.ForeColor = $fg; $e.Padding = [Windows.Forms.Padding]::new(2, 4, 2, 4); $e.add_Click($acao); [void]$m.Items.Add($e)
 }
 function Atualizar-Tray {
-  $e = Estado; $semConexao = $Sh.Falhas -ge 2; $quieto = Silenciado
+  $e = Estado; $semConexao = $Sh.Falhas -ge 2 -or ($Sh.Falhas -and -not $Sh.Ultima); $quieto = Silenciado
   if ($semConexao)         { $cor = '#8A8A8A'; $txt = '!';  $tip = 'Farol: sem conexão' }
   elseif ($e.Falhos.Count) { $cor = '#D93025'; $txt = if ($e.Falhos.Count -gt 9) { '9+' } else { "$($e.Falhos.Count)" }; $tip = $e.Resumo }
   elseif ($e.Rodando.Count){ $cor = '#F29900'; $txt = '⟳'; $tip = $e.Resumo }
@@ -777,7 +773,7 @@ function Pintar-Vazio($ctl, $e) {
 }
 function Nova-Vazio($larg) {
   $n = @($Sh.Projetos | Where-Object { $_ }).Count
-  $txt = if ($Sh.Versao -eq 0) { @{ T = 'Carregando…'; D = 'Buscando seus projetos no GitLab' } }
+  $txt = if (-not $Sh.Ultima) { @{ T = 'Carregando…'; D = 'Buscando seus projetos no GitLab' } }
          elseif ($busca.Text.Trim()) { @{ T = 'Nada encontrado'; D = 'Tente outro termo' } }
          elseif (@($Sh.Painel | Where-Object { $_ }).Count) { @{ T = 'Tudo dispensado'; D = 'Volta a aparecer quando mudar' } }
          else { @{ T = 'Nada pendente'; D = "$n projeto(s) monitorado(s)" } }
