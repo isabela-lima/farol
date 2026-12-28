@@ -1,0 +1,2 @@
+# .cmd precisa de CRLF, inclusive no zip baixado do GitHub
+*.cmd text eol=crlf
