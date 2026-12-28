@@ -23,8 +23,8 @@ $SoDiasUteis    = $false          # $true = fora de seg-sex os avisos ficam reti
 #   { "Intervalo": 90, "ProjetosIgnorar": [123], "Apelidos": { "1950": "minha UI" }, "SucessoSempre": true }
 $ArqCfg = Join-Path $PSScriptRoot 'config.json'
 if (Test-Path $ArqCfg) { try { (Get-Content $ArqCfg -Raw | ConvertFrom-Json -AsHashtable).GetEnumerator() | ForEach-Object { $Cfg[$_.Key] = $_.Value } } catch { Write-Host "config.json inválido: $($_.Exception.Message)" } }
-if (-not $Cfg.Base) { Write-Host 'Endereço do GitLab não configurado. Rode instalar.ps1 (ou defina GITLAB_URL).'; exit 1 }
-if (-not $env:GITLAB_TOKEN) { Write-Host 'Defina a variável de ambiente GITLAB_TOKEN (token pessoal do GitLab com escopo read_api). Rode instalar.ps1.'; exit 1 }
+if (-not $Cfg.Base) { Write-Host 'Endereço do GitLab não configurado. Rode instalar.ps1 (ou defina GITLAB_URL).'; exit 2 }
+if (-not $env:GITLAB_TOKEN) { Write-Host 'Defina a variável de ambiente GITLAB_TOKEN (token pessoal do GitLab com escopo read_api). Rode instalar.ps1.'; exit 2 }
 $Raiz = $Cfg.Base -replace '/api/v4$', ''
 
 # ======================= MOTOR (roda em thread de fundo) =======================
@@ -386,7 +386,7 @@ $Sh = [hashtable]::Synchronized(@{ Fila = [Collections.Concurrent.ConcurrentQueu
 $Rodando = 'running', 'pending', 'created', 'preparing', 'waiting_for_resource', 'scheduled'
 
 function Log($m) {
-  $l = "$(Get-Date -f 's') $m"; Write-Host $l
+  $l = "$(Get-Date -f 's') $m"; try { Write-Host $l } catch {}
   try { if ((Test-Path $Cfg.Log) -and (Get-Item $Cfg.Log).Length -gt 1MB) { Move-Item $Cfg.Log "$($Cfg.Log).old" -Force }; Add-Content $Cfg.Log $l } catch {}
 }
 function Desenha($cor, $texto, $tam = 32, $quad = $false) {
@@ -473,7 +473,13 @@ if ($Once) {
 }
 
 $mutex = [Threading.Mutex]::new($false, 'Local\gitlab-notify')
-if (-not $mutex.WaitOne(0)) { Write-Host 'Já existe uma instância rodando.'; exit }
+# aberto pelo iniciar.cmd: guarda o conhost da tarefa, para encerrar junto quando a tarefa for parada
+$Janela = $null
+try { $pai = (Get-Process -Id $PID).Parent; if ($pai.Name -eq 'cmd' -and $pai.Parent.Name -eq 'conhost') { $Janela = $pai.Parent; [void]$Janela.Handle } } catch {}
+if ($env:FAROL_TAREFA -and -not $Janela) { exit 0 }   # tarefa parada durante a espera do iniciar.cmd: não reabre
+# espera a instância anterior terminar (reinício da tarefa); se ela caiu sem liberar, a trava já é nossa
+try { $livre = $mutex.WaitOne(60000) } catch [Threading.AbandonedMutexException] { $livre = $true }
+if (-not $livre) { Write-Host 'Já existe uma instância rodando.'; exit }
 
 Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing, System.Drawing.Primitives, System.ComponentModel.Primitives, System.Runtime, System.Collections -TypeDefinition @"
 using System; using System.Drawing; using System.Runtime.InteropServices; using System.Windows.Forms;
@@ -897,6 +903,7 @@ function Start-Motor {
 $verUI = -1; $avisouOff = $false; $silAnterior = $null
 $timer = [Windows.Forms.Timer]::new(); $timer.Interval = 1000
 $timer.add_Tick({
+  if ($Janela -and $Janela.HasExited) { Log 'tarefa parada; encerrando'; $Sh.Parar = $true; $ni.Visible = $false; [Windows.Forms.Application]::Exit(); return }
   try {
     # motor vivo?
     if ($Motor_ps.InvocationStateInfo.State -ne 'Running' -and (Get-Date) -gt $proxTentativa) {

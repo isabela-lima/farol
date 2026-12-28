@@ -4,6 +4,7 @@ Farol: avisos do GitLab na bandeja do Windows (PowerShell 7 + WinForms + BurntTo
 
 ## Arquivos
 - `gitlab-notify.ps1`: o app (busca no GitLab em segundo plano, ícone na bandeja, painel e toasts).
+- `iniciar.cmd`: usado pela tarefa agendada; abre o app sem janela e reabre em 1 min se ele cair (código 0 = `Sair`, 2 = falta configuração).
 - `instalar.ps1`: instala o BurntToast, grava o endereço em `config.json`, pede o token e cria a tarefa agendada `GitLab Notify`.
 - `desinstalar.ps1`: remove a tarefa; com `-RemoverToken`, também o token.
 

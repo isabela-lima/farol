@@ -2,7 +2,7 @@
 # Rode no PowerShell 7:  pwsh -ExecutionPolicy Bypass -File .\instalar.ps1
 $ErrorActionPreference = 'Stop'
 if ($PSVersionTable.PSVersion.Major -lt 7) { Write-Host 'Precisa do PowerShell 7 (pwsh). Instale com: winget install Microsoft.PowerShell'; exit 1 }
-$dir = $PSScriptRoot; $script = Join-Path $dir 'gitlab-notify.ps1'
+$dir = $PSScriptRoot
 
 # 1) BurntToast
 if (-not (Get-Module -ListAvailable BurntToast)) {
@@ -36,11 +36,12 @@ catch {
 }
 
 # arquivos vindos de zip baixado ficam marcados como "da internet" e seriam bloqueados
-Get-ChildItem $dir -Filter *.ps1 | Unblock-File
+Get-ChildItem $dir -File | Where-Object Extension -in '.ps1', '.cmd' | Unblock-File
 
 # 3) Tarefa agendada (inicia ao entrar no Windows)
 $pwsh = (Get-Command pwsh).Source
-$acao = New-ScheduledTaskAction -Execute $pwsh -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$script`""
+# conhost --headless: sem janela que possa ser fechada; iniciar.cmd reabre o app se ele cair
+$acao = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\conhost.exe" -Argument "--headless cmd.exe /c call `"$(Join-Path $dir 'iniciar.cmd')`" `"$pwsh`""
 $gatilho = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
 $cfg = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
 Register-ScheduledTask -TaskName 'GitLab Notify' -Action $acao -Trigger $gatilho -Settings $cfg -Force | Out-Null
