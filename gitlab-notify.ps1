@@ -877,7 +877,7 @@ $abas.add_MouseDown({ param($s, $e)
   if (-not $sobre -and $e.Button -eq 'Left') { Arrastar-Painel }
 })
 $form.add_Deactivate({ if (((Get-Date) - $ultimoShow).TotalMilliseconds -gt 600) { Esconder-Painel } })
-$form.add_FormClosing({ param($s, $e) $e.Cancel = $true; Esconder-Painel })
+$form.add_FormClosing({ param($s, $e) if ($e.CloseReason -eq 'UserClosing') { $e.Cancel = $true; Esconder-Painel } })
 # motor em thread de fundo
 $Motor_ps = $null; $proxTentativa = Get-Date
 function Start-Motor {
