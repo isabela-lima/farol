@@ -60,7 +60,7 @@ $Motor = {
     $ids = @($ev.project_id | Where-Object { $_ }) + $C.ProjetosExtras + $E.MrProjs
     $E.Projetos = @($ids | Sort-Object -Unique | Where-Object { $C.ProjetosIgnorar -notcontains $_ })
     foreach ($id in $E.Projetos) {
-      if (-not $E.Nomes.ContainsKey($id)) { try { $p = Api "/projects/$id"; $E.Nomes[$id] = $p.path; $E.Branch[$id] = $p.default_branch } catch { $E.Nomes[$id] = "$id" } }
+      [void](Nome-Proj $id)
     }
     Log "projetos monitorados: $($E.Projetos.Count)"
   }
@@ -109,7 +109,7 @@ $Motor = {
     if ($rest -gt 0.5) { "há $dec min  ·  ~$([int][Math]::Ceiling($rest)) min restantes" } else { "há $dec min  ·  além do normal (típico $([int][Math]::Round($dur / 60)) min)" }
   }
   function Nome-Proj($id) {
-    if (-not $E.Nomes.ContainsKey($id)) { try { $p = Api "/projects/$id"; $E.Nomes[$id] = $p.path; $E.Branch[$id] = $p.default_branch } catch { $E.Nomes[$id] = "$id" } }
+    if (-not $E.Nomes.ContainsKey($id)) { try { $p = Api "/projects/$id"; $E.Nomes[$id] = $p.path; $E.Branch[$id] = $p.default_branch } catch { Log "projeto $id : $($_.Exception.Message)"; return "$id" } }
     $E.Nomes[$id]
   }
   function Add-Painel($sec, $ic, $t, $sub, $stat, $prog, $eta, $url, $key, $estado, $proj = $null) {
@@ -307,16 +307,17 @@ $Motor = {
     } catch { Log "merges recentes: $($_.Exception.Message)" }
     foreach ($p in $(if ($Sh.Mon.Pipelines) { $E.Projetos } else { @() })) {
       try {
+        $nm = Nome-Proj $p
         $pls = @(Api "/projects/$p/pipelines?username=$User&updated_after=$desde&per_page=30" | Where-Object { $_.ref -notlike 'refs/merge-requests/*' } | Sort-Object id)
         foreach ($pl in $pls) {
           if ($E.MeusShas[[string]$pl.sha]) { continue }   # deploy de merge meu: tratado abaixo
           if ($E.Coberto["$p|$($pl.ref)"]) { continue }   # já coberto pelo pipeline do MR
           if ($pl.status -eq 'failed' -and $pl.ref -ne $E.Branch[$p] -and -not (Branch-Existe $p $pl.ref)) { continue }   # branch já apagada
-          Tratar-Pipeline $pl $p "$($E.Nomes[$p]) · $($pl.ref)" "$p|$($pl.ref)" $primeira 'Pipeline'
+          Tratar-Pipeline $pl $p "$nm · $($pl.ref)" "$p|$($pl.ref)" $primeira 'Pipeline'
         }
         if ($C.AvisarPrincipal -and $E.Branch[$p]) {
-          $pm = @(Api "/projects/$p/pipelines?ref=$($E.Branch[$p])&per_page=1") | Select-Object -First 1
-          if ($pm -and -not $E.MeusShas[[string]$pm.sha]) { Tratar-Pipeline $pm $p "$($E.Nomes[$p]) · $($E.Branch[$p]) (principal)" "main|$p" $primeira 'Pipeline da principal' }
+          $pm = @(Api "/projects/$p/pipelines?ref=$([uri]::EscapeDataString($E.Branch[$p]))&per_page=1") | Select-Object -First 1
+          if ($pm -and -not $E.MeusShas[[string]$pm.sha]) { Tratar-Pipeline $pm $p "$nm · $($E.Branch[$p]) (principal)" "main|$p" $primeira 'Pipeline da principal' }
         }
       } catch { Log "pipelines $p falhou: $($_.Exception.Message)" }
     }
