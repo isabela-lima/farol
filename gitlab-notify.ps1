@@ -173,7 +173,7 @@ $Motor = {
 
     # 1) To-Dos (só avisa os criados depois do início)
     $tl = @(& { if ($Sh.Mon.Todos) { Api '/todos?state=pending&per_page=50' } } | Where-Object { $C.IgnorarTodos -notcontains $_.action_name })
-    $Sh.Todos = @($tl | ForEach-Object { [pscustomobject]@{ T = "$($Acoes[$_.action_name] ?? $_.action_name) · $($_.project.path): $($_.target.title)"; U = $_.target_url } })
+    $Sh.Todos = @($tl | ForEach-Object { [pscustomobject]@{ T = "$($Acoes[$_.action_name] ?? $_.action_name) · $($_.project.path): $($_.target.title)"; U = $_.target_url; K = "todos$($_.project.id)" } })
     $raizT = $C.Base -replace '/api/v4$', ''
     foreach ($gp in @($tl | Group-Object { $_.project.id })) {
       $its = @($gp.Group); $pr = $its[0].project; $pj = if ($pr) { $pr.id } else { $null }
@@ -209,7 +209,7 @@ $Motor = {
         if (-not $E.Vistos.ContainsKey($k)) { $E.Vistos[$k] = 1; if (-not $primeira) { Aviso 'Review aguardando você' "$($m.title)`n$($m.author.name) · há $(Idade $hr)" $m.web_url } }
       }
       $est = switch ($meu) { 'unreviewed' { 'aguardando você' } 'reviewed' { 'revisado' } 'approved' { 'aprovado por você' } 'requested_changes' { 'você pediu mudanças' } default { $meu } }
-      $lista += [pscustomobject]@{ T = "$($m.title)  ·  $($m.author.name)  ·  $(Idade $hr)  ·  $est"; U = $m.web_url; C = $cor }
+      $lista += [pscustomobject]@{ T = "$($m.title)  ·  $($m.author.name)  ·  $(Idade $hr)  ·  $est"; U = $m.web_url; C = $cor; K = "rv$($m.id)" }
       Add-Painel ($meu -eq 'unreviewed' ? 'acao' : 'obs') 'review' $m.title "$($m.author.name)  ·  $(Idade $hr)  ·  $est" $(if ($plst) { @($plst) } else { @() }) $null '' $m.web_url "rv$($m.id)" "$meu|$($m.sha)" $m.project_id
     }
     $Sh.Rev = $lista
@@ -542,18 +542,21 @@ function Fora-Do-Horario {
 }
 function Silenciado { (Get-Date) -lt $Soneca -or (Fora-Do-Horario) }
 
+# item dispensado no painel (✕) também não conta no ícone nem no menu, até mudar de estado
+function Visivel($k) { $i = @($Sh.Painel | Where-Object { $_ -and $_.Key -eq $k })[0]; -not $i -or $Dispensados[$k] -ne $i.Estado }
 function Estado {
-  $f = @($Sh.Atual.Values | Where-Object { $_.S -eq 'failed' })
+  $f = @($Sh.Atual.GetEnumerator() | Where-Object { $_.Value.S -eq 'failed' -and (Visivel $(if ($_.Key -like 'mr|*') { "mr$($_.Key.Substring(3))" } else { "pp$($_.Key)" })) } | ForEach-Object { $_.Value })
+  $rev = @($Sh.Rev | Where-Object { $_ -and (Visivel $_.K) }); $tds = @($Sh.Todos | Where-Object { $_ -and (Visivel $_.K) })
   $r = @($Sh.Atual.Values | Where-Object { $_.S -in $Rodando })
-  [pscustomobject]@{ Falhos = $f; Rodando = $r
-    Resumo = "Farol: $($f.Count) falha(s) · $($r.Count) rodando · $(@($Sh.Rev).Count) revisar · $(@($Sh.Todos).Count) To-Dos" }
+  [pscustomobject]@{ Falhos = $f; Rodando = $r; Rev = $rev; Todos = $tds
+    Resumo = "Farol: $($f.Count) falha(s) · $($r.Count) rodando · $($rev.Count) revisar · $($tds.Count) To-Dos" }
 }
 function Texto-Resumo {
   $e = Estado; $l = [Collections.Generic.List[string]]::new()
   $l.Add("GitLab — $(Get-Date -f 'dd/MM HH:mm')")
   if ($e.Falhos.Count) { $l.Add('Pipelines com falha:'); $e.Falhos | ForEach-Object { $l.Add("- $($_.T)") } }
   if (@($Sh.Meus).Count) { $l.Add('Meus MRs abertos:'); $Sh.Meus | ForEach-Object { $l.Add("- $($_.T)") } }
-  if (@($Sh.Rev).Count) { $l.Add('Para revisar:'); $Sh.Rev | ForEach-Object { $l.Add("- $($_.T)") } }
+  if ($e.Rev.Count) { $l.Add('Para revisar:'); $e.Rev | ForEach-Object { $l.Add("- $($_.T)") } }
   if ($l.Count -eq 1) { $l.Add('Tudo em dia.') }
   $l -join "`n"
 }
@@ -580,7 +583,7 @@ function Atualizar-Tray {
   if ($semConexao)         { $cor = '#8A8A8A'; $txt = '!';  $tip = 'Farol: sem conexão' }
   elseif ($e.Falhos.Count) { $cor = '#D93025'; $txt = if ($e.Falhos.Count -gt 9) { '9+' } else { "$($e.Falhos.Count)" }; $tip = $e.Resumo }
   elseif ($e.Rodando.Count){ $cor = '#F29900'; $txt = '⟳'; $tip = $e.Resumo }
-  elseif (@($Sh.Rev).Count -or @($Sh.Todos).Count) { $cor = '#1A73E8'; $q = @($Sh.Rev).Count + @($Sh.Todos).Count; $txt = if ($q -gt 9) { '9+' } else { "$q" }; $tip = $e.Resumo }
+  elseif ($e.Rev.Count -or $e.Todos.Count) { $cor = '#1A73E8'; $q = $e.Rev.Count + $e.Todos.Count; $txt = if ($q -gt 9) { '9+' } else { "$q" }; $tip = $e.Resumo }
   elseif (@($Sh.Meus).Count) { $cor = '#8E44AD'; $q = @($Sh.Meus).Count; $txt = if ($q -gt 9) { '9+' } else { "$q" }; $tip = "Farol: $q MR(s) seu(s) aberto(s), aguardando" }
   else                     { $cor = '#188038'; $txt = '✔'; $tip = $e.Resumo }
   if ($quieto) { $tip = "🔕 $tip" }
@@ -603,12 +606,12 @@ function Atualizar-Tray {
   elseif ($quieto -and (Get-Date) -lt $Soneca) { $aviso = "🔕 Avisos silenciados até $($Soneca.ToString('HH:mm'))" }
   elseif ($quieto) { $aviso = '🔕 Fora do horário: avisos retidos' }
   if ($aviso) { $of = [Windows.Forms.ToolStripLabel]::new($aviso); $of.ForeColor = $cinza; $of.Padding = [Windows.Forms.Padding]::new(6, 6, 6, 4); [void]$m.Items.Add($of) }
-  $tem = $e.Falhos.Count + $e.Rodando.Count + @($Sh.Rev).Count + @($Sh.Todos).Count + @($Sh.Meus).Count
+  $tem = $e.Falhos.Count + $e.Rodando.Count + $e.Rev.Count + $e.Todos.Count + @($Sh.Meus).Count
   if (-not $semConexao -and $tem -eq 0) { $ok = [Windows.Forms.ToolStripLabel]::new('✔  Tudo em dia'); $ok.ForeColor = $cinza; $ok.Padding = [Windows.Forms.Padding]::new(6, 8, 6, 8); [void]$m.Items.Add($ok) }
   Add-Secao $m 'Pipelines com falha' $e.Falhos '#D93025' $fg $cinza
   Add-Secao $m 'Pipelines rodando' $e.Rodando '#F29900' $fg $cinza
-  Add-Secao $m 'Para revisar' $Sh.Rev '#1A73E8' $fg $cinza
-  Add-Secao $m 'To-Dos' $Sh.Todos '#1A73E8' $fg $cinza
+  Add-Secao $m 'Para revisar' $e.Rev '#1A73E8' $fg $cinza
+  Add-Secao $m 'To-Dos' $e.Todos '#1A73E8' $fg $cinza
   Add-Secao $m 'Meus MRs abertos' $Sh.Meus '#8A8A8A' $fg $cinza
   [void]$m.Items.Add([Windows.Forms.ToolStripSeparator]::new())
   Add-Acao $m 'Abrir painel' $fg { Alternar-Painel }
@@ -700,7 +703,7 @@ function Nova-Linha($it, $larg) {
     $b = [Windows.Forms.Button]::new(); $b.Text = '✕'; $b.FlatStyle = 'Flat'; $b.FlatAppearance.BorderSize = 0; $b.FlatAppearance.MouseOverBackColor = $Tema.Line
     $b.ForeColor = $Tema.Sub; $b.BackColor = $Tema.Bg; $b.Font = [Drawing.Font]::new('Segoe UI Symbol', 8); $b.Size = [Drawing.Size]::new(20, 20)
     $b.Location = [Drawing.Point]::new($larg - 26, 5); $b.Cursor = 'Hand'; $b.Tag = $it; $dica.SetToolTip($b, 'Dispensar até mudar')
-    $b.add_Click({ param($s, $e) $script:Dispensados[$s.Tag.Key] = $s.Tag.Estado; Montar-Painel })
+    $b.add_Click({ param($s, $e) $script:Dispensados[$s.Tag.Key] = $s.Tag.Estado; Montar-Painel; Atualizar-Tray })
     $p.Controls.Add($b)
   }
   $p
