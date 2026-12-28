@@ -14,6 +14,7 @@ $Cfg = @{
   SemToast = @('review_submitted')                     # To-Dos que aparecem no menu mas não geram toast
   ToastInicio = $false; ToastMergeado = $false; ToastDemorando = $false     # $true = volta a avisar MR mergeado/fechado e pipeline demorando
   Log = (Join-Path $PSScriptRoot 'gitlab-notify.log'); EstadoArq = (Join-Path $PSScriptRoot 'estado.json'); Once = [bool]$Once
+  Provedor = (Join-Path $PSScriptRoot 'provedores\gitlab.ps1')   # de onde vêm os dados
 }
 $MaxToasts      = 3               # acima disso, vira 1 toast-resumo
 $HorarioAvisos  = ''              # ex.: '08:00-19:00' (fora disso os avisos ficam retidos). Vazio = sempre
@@ -31,17 +32,14 @@ $Raiz = $Cfg.Base -replace '/api/v4$', ''
 $Motor = {
   param($Sh, $C)
   $ErrorActionPreference = 'Stop'
-  $User = $C.User; $H = @{ 'PRIVATE-TOKEN' = $env:GITLAB_TOKEN }
+  $User = $C.User
   function Log($m) { try { $l = "$(Get-Date -f 's') $m"; if ($C.Once) { Write-Host $l }
       if ((Test-Path $C.Log) -and (Get-Item $C.Log).Length -gt 1MB) { Move-Item $C.Log "$($C.Log).old" -Force }; Add-Content $C.Log $l } catch {} }
-  function Api($path) { Invoke-RestMethod "$($C.Base)$path" -Headers $H -TimeoutSec 15 | ForEach-Object { $_ } | Where-Object { $null -ne $_ } }
+  . $C.Provedor
   function Aviso($t, $x, $u) { $Sh.Fila.Enqueue([pscustomobject]@{ T = $t; X = $x; U = $u }) }
   function Idade($h) { if ($h -lt 1) { '<1 h' } elseif ($h -lt 48) { "$([int]$h) h" } else { "$([int]($h / 24)) d" } }
   function Horas($iso) { ((Get-Date).ToUniversalTime() - ([datetime]$iso).ToUniversalTime()).TotalHours }
 
-  $Acoes = @{ assigned='MR atribuído'; review_requested='Review pedido'; mentioned='Menção'; directly_addressed='Mencionou você'
-              approval_required='Aprovação necessária'; unmergeable='MR com conflito'; marked='To-Do'; review_submitted='Review enviado'
-              ssh_key_expired='Chave SSH expirando'; merge_train_removed='Removido da merge train' }
   $StatusMr = @{ mergeable='pronto p/ merge'; ci_must_pass='aguardando CI'; not_approved='falta aprovação'; conflict='conflito'
                  need_rebase='precisa rebase'; discussions_not_resolved='discussões abertas'; draft_status='draft'
                  checking='verificando'; unchecked='verificando'; blocked_status='bloqueado' }
@@ -52,8 +50,7 @@ $Motor = {
   if (-not $E.Ultimo) { $E.Ultimo = @{} }
 
   function Descobrir {
-    $ev = Api "/users/$($E.Uid)/events?after=$((Get-Date).AddDays(-$C.DiasHistorico).ToString('yyyy-MM-dd'))&per_page=100"
-    $ids = @($ev.project_id | Where-Object { $_ }) + $C.ProjetosExtras + $E.MrProjs
+    $ids = @(P-ProjetosAtivos $E.Uid $C.DiasHistorico) + $C.ProjetosExtras + $E.MrProjs
     $E.Projetos = @($ids | Sort-Object -Unique | Where-Object { $C.ProjetosIgnorar -notcontains $_ })
     foreach ($id in $E.Projetos) {
       [void](Nome-Proj $id)
@@ -63,12 +60,12 @@ $Motor = {
   # nomes dos jobs que falharam (em cache por pipeline)
   function Jobs-Falhos($pl, $proj) {
     if ($E.Jobs.ContainsKey($pl.id)) { return $E.Jobs[$pl.id] }
-    $r = [pscustomobject]@{ Txt = ''; Url = $pl.web_url }; $ok = $true
+    $r = [pscustomobject]@{ Txt = ''; Url = $pl.Url }; $ok = $true
     try {
-      $js = @(Api "/projects/$proj/pipelines/$($pl.id)/jobs?scope=failed&per_page=10" | Where-Object { -not $_.allow_failure })
+      $js = @(P-JobsFalhos $proj $pl.id)
       if ($js.Count) {
-        $r.Txt = (($js | Select-Object -First 3 | ForEach-Object { "$($_.name) ($($_.stage))" }) -join ', ') + $(if ($js.Count -gt 3) { " +$($js.Count - 3)" } else { '' })
-        $r.Url = $js[0].web_url
+        $r.Txt = (($js | Select-Object -First 3 | ForEach-Object { "$($_.Nome) ($($_.Etapa))" }) -join ', ') + $(if ($js.Count -gt 3) { " +$($js.Count - 3)" } else { '' })
+        $r.Url = $js[0].Url
       }
     } catch { $ok = $false; Log "jobs $($pl.id): $($_.Exception.Message)" }
     if ($ok) { $E.Jobs[$pl.id] = $r }; $r
@@ -77,14 +74,13 @@ $Motor = {
   function Branch-Existe($proj, $ref) {
     $k = "$proj|$ref"; $cache = $E.Br[$k]
     if ($cache -and ((Get-Date) - $cache.T).TotalMinutes -lt 10) { return $cache.V }
-    $v = $true
-    try { Api "/projects/$proj/repository/branches/$([uri]::EscapeDataString($ref))" | Out-Null } catch { if ("$($_.Exception.Message)" -match '404') { $v = $false } }
+    $v = P-BranchExiste $proj $ref
     $E.Br[$k] = @{ T = (Get-Date); V = $v }; $v
   }
   # quem disparou o pipeline (cache)
   function Autor-Pipeline($pl, $proj) {
     if ($E.Autor.ContainsKey($pl.id)) { return $E.Autor[$pl.id] }
-    $n = ''; try { $n = [string](Api "/projects/$proj/pipelines/$($pl.id)").user.name; $E.Autor[$pl.id] = $n } catch { Log "autor $($pl.id): $($_.Exception.Message)" }
+    $n = ''; try { $n = [string](P-DetalhePipeline $proj $pl.id).Autor; $E.Autor[$pl.id] = $n } catch { Log "autor $($pl.id): $($_.Exception.Message)" }
     $n
   }
   # duração (s) do último pipeline que passou na mesma ref (cache 30 min)
@@ -93,19 +89,19 @@ $Motor = {
     if ($cache -and ((Get-Date) - $cache.T).TotalMinutes -lt 30) { return $cache.V }
     $v = $null
     try {
-      $ok = @(Api "/projects/$proj/pipelines?ref=$([uri]::EscapeDataString($ref))&status=success&per_page=1") | Select-Object -First 1
-      if ($ok) { $v = (Api "/projects/$proj/pipelines/$($ok.id)").duration }
+      $ok = P-UltimoSucesso $proj $ref
+      if ($ok) { $v = (P-DetalhePipeline $proj $ok.Id).Duracao }
     } catch { Log "duração $k : $($_.Exception.Message)" }
     $E.Dur[$k] = @{ T = (Get-Date); V = $v }; $v
   }
   function Eta($pl, $proj) {
-    $dur = Duracao-Tipica $proj $pl.ref; $dec = [int]((Horas $pl.created_at) * 60)
+    $dur = Duracao-Tipica $proj $pl.ref; $dec = [int]((Horas $pl.Criado) * 60)
     if (-not $dur) { return "há $dec min" }
     $rest = $dur / 60 - $dec
     if ($rest -gt 0.5) { "há $dec min  ·  ~$([int][Math]::Ceiling($rest)) min restantes" } else { "há $dec min  ·  além do normal (típico $([int][Math]::Round($dur / 60)) min)" }
   }
   function Nome-Proj($id) {
-    if (-not $E.Nomes.ContainsKey($id)) { try { $p = Api "/projects/$id"; $E.Nomes[$id] = $p.path; $E.Branch[$id] = $p.default_branch } catch { Log "projeto $id : $($_.Exception.Message)"; return "$id" } }
+    if (-not $E.Nomes.ContainsKey($id)) { try { $p = P-Projeto $id; $E.Nomes[$id] = $p.Nome; $E.Branch[$id] = $p.Principal } catch { Log "projeto $id : $($_.Exception.Message)"; return "$id" } }
     $E.Nomes[$id]
   }
   function Add-Painel($sec, $ic, $t, $sub, $stat, $prog, $eta, $url, $key, $estado, $proj = $null) {
@@ -117,7 +113,7 @@ $Motor = {
     if ($cache -and $cache.Id -eq $pl.id -and $cache.St -eq $pl.status) { return $cache }
     $r = [pscustomobject]@{ Id = $pl.id; St = $pl.status; Stat = @($pl.status); Q = $null; QN = 0 }
     try {
-      $lst = @(Api "/projects/$proj/pipelines?ref=$([uri]::EscapeDataString($pl.ref))&per_page=8" | Sort-Object id -Descending)
+      $lst = @(P-PipelinesDaRef $proj $pl.ref 8 | Sort-Object Id -Descending)
       if ($lst.Count) {
         $s5 = @($lst | Select-Object -First 5 | ForEach-Object { $_.status }); [array]::Reverse($s5); $r.Stat = $s5
         if ($pl.status -eq 'failed') { foreach ($x in $lst) { if ($x.status -eq 'failed') { $r.Q = $x; $r.QN++ } else { break } } }
@@ -127,13 +123,13 @@ $Motor = {
     $r
   }
   function Txt-Quebrou($pl, $proj, $rotulo, $hi) {
-    if ($rotulo -eq 'Pipeline') { return "falhou há $(Idade (Horas $pl.created_at))" }
-    if ($hi.Q -and $hi.QN -gt 1) { $q = Autor-Pipeline $hi.Q $proj; if ($q) { return "primeiro quebrado por $q há $(Idade (Horas $hi.Q.created_at))" } }
-    $q = Autor-Pipeline $pl $proj; if ($q) { return "disparado por $q há $(Idade (Horas $pl.created_at))" }
-    "falhou há $(Idade (Horas $pl.created_at))"
+    if ($rotulo -eq 'Pipeline') { return "falhou há $(Idade (Horas $pl.Criado))" }
+    if ($hi.Q -and $hi.QN -gt 1) { $q = Autor-Pipeline $hi.Q $proj; if ($q) { return "primeiro quebrado por $q há $(Idade (Horas $hi.Q.Criado))" } }
+    $q = Autor-Pipeline $pl $proj; if ($q) { return "disparado por $q há $(Idade (Horas $pl.Criado))" }
+    "falhou há $(Idade (Horas $pl.Criado))"
   }
   function Tratar-Pipeline($pl, $proj, $txt, $rk, $primeira, $rotulo) {
-    $url = $pl.web_url; $menu = $txt; $jobs = ''; $qtxt = ''; $prog = $null; $eta = ''
+    $url = $pl.Url; $menu = $txt; $jobs = ''; $qtxt = ''; $prog = $null; $eta = ''
     $hi = Historico $pl $proj $rk
     if ($pl.status -eq 'failed') {
       $j = Jobs-Falhos $pl $proj; $url = $j.Url; $jobs = $j.Txt; if ($jobs) { $menu = "$txt  —  $jobs" }
@@ -141,16 +137,16 @@ $Motor = {
     }
     if ($pl.status -in $Rodando) {
       $eta = Eta $pl $proj; $menu = "$txt  ·  $eta"
-      $dur = Duracao-Tipica $proj $pl.ref; if ($dur) { $prog = [Math]::Min(0.97, (Horas $pl.created_at) * 3600 / $dur) }
+      $dur = Duracao-Tipica $proj $pl.ref; if ($dur) { $prog = [Math]::Min(0.97, (Horas $pl.Criado) * 3600 / $dur) }
     }
     $E.Atual[$rk] = [pscustomobject]@{ S = $pl.status; T = $menu; U = $url; N = $txt; Id = $pl.id; P = $proj }
     $E.Info[$rk] = [pscustomobject]@{ Stat = $hi.Stat; Q = $qtxt; Jobs = $jobs; Prog = $prog; Eta = $eta; Url = $url; Id = $pl.id; S = $pl.status }
     if ($pl.status -in $Rodando) {
       $ks = "st$($pl.id)"
-      if (-not $E.Vistos.ContainsKey($ks)) { $E.Vistos[$ks] = 1; if (-not $primeira -and $C.ToastInicio) { Aviso "$rotulo iniciou" "$txt`n$eta" $pl.web_url } }
+      if (-not $E.Vistos.ContainsKey($ks)) { $E.Vistos[$ks] = 1; if (-not $primeira -and $C.ToastInicio) { Aviso "$rotulo iniciou" "$txt`n$eta" $pl.Url } }
       $k = "stk$($pl.id)"
-      if ((Horas $pl.created_at) * 60 -gt $C.MinPreso -and -not $E.Vistos.ContainsKey($k)) {
-        $E.Vistos[$k] = 1; if (-not $primeira -and $C.ToastDemorando) { Aviso "$rotulo demorando" "$txt (> $($C.MinPreso) min)" $pl.web_url }
+      if ((Horas $pl.Criado) * 60 -gt $C.MinPreso -and -not $E.Vistos.ContainsKey($k)) {
+        $E.Vistos[$k] = 1; if (-not $primeira -and $C.ToastDemorando) { Aviso "$rotulo demorando" "$txt (> $($C.MinPreso) min)" $pl.Url }
       }
       return
     }
@@ -164,147 +160,146 @@ $Motor = {
   }  function Cor-Pipeline($st) { switch ($true) { ($st -eq 'failed') { '#D93025' } ($st -eq 'success') { '#188038' } ($st -in $Rodando) { '#F29900' } default { '#8A8A8A' } } }
 
   function Ciclo($primeira) {
-    if (-not $E.Uid) { $E.Uid = (Api '/user').id }
+    if (-not $E.Uid) { $E.Uid = (P-Usuario).Id }
     $E.Atual = @{}; $E.Coberto = @{}; $E.Painel = [Collections.Generic.List[object]]::new()
 
     # 1) To-Dos (só avisa os criados depois do início)
-    $tl = @(& { if ($Sh.Mon.Todos) { Api '/todos?state=pending&per_page=50' } } | Where-Object { $C.IgnorarTodos -notcontains $_.action_name })
-    $Sh.Todos = @($tl | ForEach-Object { [pscustomobject]@{ T = "$($Acoes[$_.action_name] ?? $_.action_name) · $($_.project.path): $($_.target.title)"; U = $_.target_url; K = "todos$($_.project.id)" } })
-    $raizT = $C.Base -replace '/api/v4$', ''
-    foreach ($gp in @($tl | Group-Object { $_.project.id })) {
-      $its = @($gp.Group); $pr = $its[0].project; $pj = if ($pr) { $pr.id } else { $null }
-      Add-Painel 'acao' 'info' "To-Dos pendentes$(if ($pj) { ' · ' + (Nome-Proj $pj) }) ($($its.Count))" (($its | Select-Object -First 3 | ForEach-Object { $_.target.title }) -join "`n") @() $null '' $(if ($pj) { "$raizT/dashboard/todos?project_id=$pj" } else { "$raizT/dashboard/todos" }) "todos$pj" "$($its.Count)" $pj
+    $tl = @(& { if ($Sh.Mon.Todos) { P-Pendencias } } | Where-Object { $C.IgnorarTodos -notcontains $_.Tipo })
+    $Sh.Todos = @($tl | ForEach-Object { [pscustomobject]@{ T = "$($_.Rotulo) · $($_.ProjNome): $($_.Titulo)"; U = $_.Url; K = "todos$($_.Proj)" } })
+    foreach ($gp in @($tl | Group-Object Proj)) {
+      $its = @($gp.Group); $pj = $its[0].Proj
+      Add-Painel 'acao' 'info' "To-Dos pendentes$(if ($pj) { ' · ' + (Nome-Proj $pj) }) ($($its.Count))" (($its | Select-Object -First 3 | ForEach-Object { $_.Titulo }) -join "`n") @() $null '' (P-UrlPendencias $pj) "todos$pj" "$($its.Count)" $pj
     }
     foreach ($t in $tl) {
-      $k = "t$($t.id)"; if ($E.Vistos.ContainsKey($k)) { continue }; $E.Vistos[$k] = 1
-      if ($primeira -or [datetime]$t.created_at -lt $E.Inicio -or $C.SemToast -contains $t.action_name) { continue }
-      Aviso ($Acoes[$t.action_name] ?? $t.action_name) "$($t.project.path): $($t.target.title)" $t.target_url
+      $k = "t$($t.Id)"; if ($E.Vistos.ContainsKey($k)) { continue }; $E.Vistos[$k] = 1
+      if ($primeira -or [datetime]$t.Criado -lt $E.Inicio -or $C.SemToast -contains $t.Tipo) { continue }
+      Aviso $t.Rotulo "$($t.ProjNome): $($t.Titulo)" $t.Url
     }
 
     # 2) MRs onde sou revisora: commits novos, autor, pipeline, idade, espera
-    $rv = @(& { if ($Sh.Mon.MRs) { Api "/merge_requests?scope=all&reviewer_username=$User&state=opened&per_page=50" } }); $lista = @()
+    $rv = @(& { if ($Sh.Mon.MRs) { P-PRsParaRevisar $User } }); $lista = @()
     foreach ($m in $rv) {
       $prev = $E.ShaRev[$m.id]; $E.ShaRev[$m.id] = $m.sha
-      if ($prev -and $prev -ne $m.sha -and -not $primeira) { Aviso 'MR atualizado' $m.title $m.web_url }
-      $pn = $E.NotasRev[$m.id]; $E.NotasRev[$m.id] = $m.user_notes_count
-      if ($null -ne $pn -and $m.user_notes_count -gt $pn -and -not $primeira) {
+      if ($prev -and $prev -ne $m.sha -and -not $primeira) { Aviso 'MR atualizado' $m.Titulo $m.Url }
+      $pn = $E.NotasRev[$m.id]; $E.NotasRev[$m.id] = $m.Comentarios
+      if ($null -ne $pn -and $m.Comentarios -gt $pn -and -not $primeira) {
         try {
-          $nt = @(Api "/projects/$($m.project_id)/merge_requests/$($m.iid)/notes?sort=desc&order_by=created_at&per_page=10") | Where-Object { -not $_.system } | Select-Object -First 1
-          if ($nt -and $nt.author.username -ne $User) {
-            $corpo = ($nt.body -replace '\s+', ' '); if ($corpo.Length -gt 110) { $corpo = $corpo.Substring(0, 107) + '...' }
-            Aviso 'Comentário em MR que você revisa' "$($nt.author.name): $corpo`n$($m.title)" $m.web_url
+          $nt = P-UltimoComentario $m
+          if ($nt -and $nt.Login -ne $User) {
+            $corpo = ($nt.Texto -replace '\s+', ' '); if ($corpo.Length -gt 110) { $corpo = $corpo.Substring(0, 107) + '...' }
+            Aviso 'Comentário em MR que você revisa' "$($nt.Nome): $corpo`n$($m.Titulo)" $m.Url
           }
-        } catch { Log "notas rev $($m.iid): $($_.Exception.Message)" }
+        } catch { Log "notas rev $($m.Num): $($_.Exception.Message)" }
       }
       $cor = '#8A8A8A'; $meu = 'unreviewed'; $plst = ''
-      if ($Sh.Mon.Pipelines) { try { $pl = @(Api "/projects/$($m.project_id)/merge_requests/$($m.iid)/pipelines?per_page=1") | Select-Object -First 1; if ($pl) { $cor = Cor-Pipeline $pl.status; $plst = $pl.status } } catch { Log "pipeline rev $($m.iid): $($_.Exception.Message)" } }
-      try { $r = @(Api "/projects/$($m.project_id)/merge_requests/$($m.iid)/reviewers") | Where-Object { $_.user.username -eq $User } | Select-Object -First 1; if ($r) { $meu = $r.state } } catch {}
-      $hr = Horas $m.created_at
+      if ($Sh.Mon.Pipelines) { try { $pl = P-PipelineDoPR $m; if ($pl) { $cor = Cor-Pipeline $pl.status; $plst = $pl.status } } catch { Log "pipeline rev $($m.Num): $($_.Exception.Message)" } }
+      try { $r = @(P-Revisoes $m) | Where-Object { $_.Login -eq $User } | Select-Object -First 1; if ($r) { $meu = $r.Estado } } catch {}
+      $hr = Horas $m.Criado
       if ($meu -eq 'unreviewed' -and $hr -gt $C.EsperaReviewHoras) {
         $k = "rw$($m.id)"
-        if (-not $E.Vistos.ContainsKey($k)) { $E.Vistos[$k] = 1; if (-not $primeira) { Aviso 'Review aguardando você' "$($m.title)`n$($m.author.name) · há $(Idade $hr)" $m.web_url } }
+        if (-not $E.Vistos.ContainsKey($k)) { $E.Vistos[$k] = 1; if (-not $primeira) { Aviso 'Review aguardando você' "$($m.Titulo)`n$($m.Autor.Nome) · há $(Idade $hr)" $m.Url } }
       }
       $est = switch ($meu) { 'unreviewed' { 'aguardando você' } 'reviewed' { 'revisado' } 'approved' { 'aprovado por você' } 'requested_changes' { 'você pediu mudanças' } default { $meu } }
-      $lista += [pscustomobject]@{ T = "$($m.title)  ·  $($m.author.name)  ·  $(Idade $hr)  ·  $est"; U = $m.web_url; C = $cor; K = "rv$($m.id)" }
-      Add-Painel ($meu -eq 'unreviewed' ? 'acao' : 'obs') 'review' $m.title "$($m.author.name)  ·  $(Idade $hr)  ·  $est" $(if ($plst) { @($plst) } else { @() }) $null '' $m.web_url "rv$($m.id)" "$meu|$($m.sha)" $m.project_id
+      $lista += [pscustomobject]@{ T = "$($m.Titulo)  ·  $($m.Autor.Nome)  ·  $(Idade $hr)  ·  $est"; U = $m.Url; C = $cor; K = "rv$($m.id)" }
+      Add-Painel ($meu -eq 'unreviewed' ? 'acao' : 'obs') 'review' $m.Titulo "$($m.Autor.Nome)  ·  $(Idade $hr)  ·  $est" $(if ($plst) { @($plst) } else { @() }) $null '' $m.Url "rv$($m.id)" "$meu|$($m.sha)" $m.Proj
     }
     $Sh.Rev = $lista
     $rvIds = @{}; foreach ($m in $rv) { $rvIds[$m.id] = 1 }
-    foreach ($m in @(& { if ($Sh.Mon.MRs) { Api '/merge_requests?scope=assigned_to_me&state=opened&per_page=30' } })) {
-      if ($m.author.username -eq $User -or $rvIds.ContainsKey($m.id)) { continue }
-      Add-Painel 'acao' 'review' $m.title "Atribuído a você  ·  $($m.author.name)  ·  $(Idade (Horas $m.created_at))" @() $null '' $m.web_url "as$($m.id)" "$($m.sha)" $m.project_id
+    foreach ($m in @(& { if ($Sh.Mon.MRs) { P-PRsAtribuidos } })) {
+      if ($m.Autor.Login -eq $User -or $rvIds.ContainsKey($m.id)) { continue }
+      Add-Painel 'acao' 'review' $m.Titulo "Atribuído a você  ·  $($m.Autor.Nome)  ·  $(Idade (Horas $m.Criado))" @() $null '' $m.Url "as$($m.id)" "$($m.sha)" $m.Proj
     }
 
     # 3) Meus MRs
-    $mm = @(& { if ($Sh.Mon.MRs) { Api '/merge_requests?scope=created_by_me&state=opened&per_page=50' } })
+    $mm = @(& { if ($Sh.Mon.MRs) { P-PRsMeus } })
     $agora = @{}; foreach ($m in $mm) { $agora[$m.id] = 1 }
     foreach ($id in @($E.MrAbertos.Keys)) {
       if ($agora.ContainsKey($id)) { continue }
       $o = $E.MrAbertos[$id]; $E.MrAbertos.Remove($id); $E.MrSt.Remove($id); $E.Notas.Remove($id); $E.Aprov.Remove($id)
       if ($primeira) { continue }
-      try { $dm = Api "/projects/$($o.pid)/merge_requests/$($o.iid)"; if ($C.ToastMergeado) { Aviso ($dm.state -eq 'merged' ? 'MR mergeado' : 'MR fechado') $o.title $o.url } }
-      catch { Log "MR $($o.iid) sumiu: $($_.Exception.Message)" }
+      try { $mesclado = P-PRMesclado $o.Proj $o.Num; if ($C.ToastMergeado) { Aviso ($mesclado ? 'MR mergeado' : 'MR fechado') $o.title $o.url } }
+      catch { Log "MR $($o.Num) sumiu: $($_.Exception.Message)" }
     }
     $meus = @()
     foreach ($m in $mm) {
-      $E.MrAbertos[$m.id] = [pscustomobject]@{ pid = $m.project_id; iid = $m.iid; title = $m.title; url = $m.web_url }
+      $E.MrAbertos[$m.id] = [pscustomobject]@{ Proj = $m.Proj; Num = $m.Num; title = $m.Titulo; url = $m.Url }
       # comentário novo de outra pessoa (ignora os seus)
-      $prev = $E.Notas[$m.id]; $E.Notas[$m.id] = $m.user_notes_count
-      if ($null -ne $prev -and $m.user_notes_count -gt $prev -and -not $primeira) {
+      $prev = $E.Notas[$m.id]; $E.Notas[$m.id] = $m.Comentarios
+      if ($null -ne $prev -and $m.Comentarios -gt $prev -and -not $primeira) {
         try {
-          $nt = @(Api "/projects/$($m.project_id)/merge_requests/$($m.iid)/notes?sort=desc&order_by=created_at&per_page=10") | Where-Object { -not $_.system } | Select-Object -First 1
-          if ($nt -and $nt.author.username -ne $User) {
-            $corpo = ($nt.body -replace '\s+', ' '); if ($corpo.Length -gt 110) { $corpo = $corpo.Substring(0, 107) + '...' }
-            Aviso 'Comentário no seu MR' "$($nt.author.name): $corpo`n$($m.title)" $m.web_url
+          $nt = P-UltimoComentario $m
+          if ($nt -and $nt.Login -ne $User) {
+            $corpo = ($nt.Texto -replace '\s+', ' '); if ($corpo.Length -gt 110) { $corpo = $corpo.Substring(0, 107) + '...' }
+            Aviso 'Comentário no seu MR' "$($nt.Nome): $corpo`n$($m.Titulo)" $m.Url
           }
-        } catch { Log "notas $($m.iid): $($_.Exception.Message)" }
+        } catch { Log "notas $($m.Num): $($_.Exception.Message)" }
       }
       # status de merge
-      $st = $m.detailed_merge_status; $ps = $E.MrSt[$m.id]; $E.MrSt[$m.id] = $st
+      $st = $m.Merge; $ps = $E.MrSt[$m.id]; $E.MrSt[$m.id] = $st
       if ($ps -and $ps -ne $st -and -not $primeira) {
-        if ($st -eq 'mergeable') { Aviso 'MR pronto para merge' $m.title $m.web_url }
-        elseif ($st -in 'conflict', 'need_rebase') { Aviso ($st -eq 'conflict' ? 'MR com conflito' : 'MR precisa de rebase') $m.title $m.web_url }
+        if ($st -eq 'mergeable') { Aviso 'MR pronto para merge' $m.Titulo $m.Url }
+        elseif ($st -in 'conflict', 'need_rebase') { Aviso ($st -eq 'conflict' ? 'MR com conflito' : 'MR precisa de rebase') $m.Titulo $m.Url }
       }
       # aprovações e pedidos de mudança
       $apr = ''; $pedem = @(); $thr = 0
       try {
-        $ap = Api "/projects/$($m.project_id)/merge_requests/$($m.iid)/approvals"; $nomes = @($ap.approved_by | ForEach-Object { $_.user.name })
+        $nomes = @(P-Aprovadores $m)
         $pa = $E.Aprov[$m.id]; $E.Aprov[$m.id] = $nomes.Count
         if ($nomes.Count) { $apr = "  ·  aprovado ($($nomes.Count))" }
-        if ($null -ne $pa -and $nomes.Count -gt $pa -and -not $primeira) { Aviso 'MR aprovado' "$($nomes[-1]) aprovou`n$($m.title)" $m.web_url }
-        foreach ($rw in @(Api "/projects/$($m.project_id)/merge_requests/$($m.iid)/reviewers")) {
-          $k = "$($m.id)|$($rw.user.username)"; $pr = $E.RevSt[$k]; $E.RevSt[$k] = $rw.state
-          if ($rw.state -eq 'requested_changes') { $pedem += $rw.user.name }
-          if ($pr -and $pr -ne $rw.state -and -not $primeira) {
-            if ($rw.state -eq 'requested_changes') { Aviso 'Pediram mudanças no seu MR' "$($rw.user.name)`n$($m.title)" $m.web_url }
-            elseif ($rw.state -eq 'reviewed') { Aviso 'MR revisado' "$($rw.user.name) revisou`n$($m.title)" $m.web_url }
+        if ($null -ne $pa -and $nomes.Count -gt $pa -and -not $primeira) { Aviso 'MR aprovado' "$($nomes[-1]) aprovou`n$($m.Titulo)" $m.Url }
+        foreach ($rw in @(P-Revisoes $m)) {
+          $k = "$($m.id)|$($rw.Login)"; $pr = $E.RevSt[$k]; $E.RevSt[$k] = $rw.Estado
+          if ($rw.Estado -eq 'requested_changes') { $pedem += $rw.Nome }
+          if ($pr -and $pr -ne $rw.Estado -and -not $primeira) {
+            if ($rw.Estado -eq 'requested_changes') { Aviso 'Pediram mudanças no seu MR' "$($rw.Nome)`n$($m.Titulo)" $m.Url }
+            elseif ($rw.Estado -eq 'reviewed') { Aviso 'MR revisado' "$($rw.Nome) revisou`n$($m.Titulo)" $m.Url }
           }
         }
-        if ($m.user_notes_count -gt 0) { $thr = @(Api "/projects/$($m.project_id)/merge_requests/$($m.iid)/discussions?per_page=100" | Where-Object { $_.notes -and $_.notes[0].resolvable -and -not $_.notes[0].resolved }).Count }
-      } catch { Log "aprovações $($m.iid): $($_.Exception.Message)" }
+        if ($m.Comentarios -gt 0) { $thr = P-ThreadsAbertas $m }
+      } catch { Log "aprovações $($m.Num): $($_.Exception.Message)" }
       # pipeline do MR (último, de qualquer autor)
       $cor = '#8A8A8A'; $pl = $null
       if ($Sh.Mon.Pipelines) {
         try {
-          $pl = @(Api "/projects/$($m.project_id)/merge_requests/$($m.iid)/pipelines?per_page=1") | Select-Object -First 1
-          if ($pl) { Tratar-Pipeline $pl $m.project_id "MR !$($m.iid): $($m.title)" "mr|$($m.id)" $primeira 'Pipeline do MR'; $cor = Cor-Pipeline $pl.status; $E.Coberto["$($m.project_id)|$($m.source_branch)"] = $true }
-        } catch { Log "pipeline do MR $($m.iid) falhou: $($_.Exception.Message)" }
+          $pl = P-PipelineDoPR $m
+          if ($pl) { Tratar-Pipeline $pl $m.Proj "MR !$($m.Num): $($m.Titulo)" "mr|$($m.id)" $primeira 'Pipeline do MR'; $cor = Cor-Pipeline $pl.status; $E.Coberto["$($m.Proj)|$($m.Branch)"] = $true }
+        } catch { Log "pipeline do MR $($m.Num) falhou: $($_.Exception.Message)" }
       }
       # painel: um item por MR
       $info = if ($pl) { $E.Info["mr|$($m.id)"] } else { $null }; $pst = if ($pl) { [string]$pl.status } else { '' }
-      $stat = if ($info) { $info.Stat } else { @() }; $rotMr = $StatusMr[$st] ?? $st; $est = "$st|$pst|$($pl.id)|$($m.user_notes_count)"
+      $stat = if ($info) { $info.Stat } else { @() }; $rotMr = $StatusMr[$st] ?? $st; $est = "$st|$pst|$($pl.id)|$($m.Comentarios)"
       $mud = $pedem.Count -gt 0 -or $thr -gt 0
       if ($mud) { $est = "$est|$($pedem -join ',')|$thr"; $jaAcao = $true }
       else { $jaAcao = ($pst -eq 'failed') -or ($st -in 'conflict', 'need_rebase', 'mergeable') }
       if ($mud) {
         $partes = @(); if ($pedem.Count) { $partes += "Alterações pedidas por $($pedem -join ', ')" }; if ($thr) { $partes += "$thr thread(s) aberta(s)" }; if ($pst -eq 'failed') { $partes += 'pipeline falhou' }
-        Add-Painel 'acao' 'chg' $m.title ($partes -join '  ·  ') $stat $null '' $m.web_url "mr$($m.id)" $est $m.project_id
+        Add-Painel 'acao' 'chg' $m.Titulo ($partes -join '  ·  ') $stat $null '' $m.Url "mr$($m.id)" $est $m.Proj
       }
-      elseif ($pst -eq 'failed') { Add-Painel 'acao' 'fail' $m.title "Pipeline: $($info.Q)$(if ($info.Jobs) { '  ·  ' + $info.Jobs })" $stat $null '' $info.Url "mr$($m.id)" $est $m.project_id }
-      elseif ($st -in 'conflict', 'need_rebase') { Add-Painel 'acao' 'fail' $m.title "Merge: $rotMr" $stat $null '' $m.web_url "mr$($m.id)" $est $m.project_id }
-      elseif ($st -eq 'mergeable') { Add-Painel 'acao' 'ok' $m.title "Pronto para merge$apr" $stat $null '' $m.web_url "mr$($m.id)" $est $m.project_id }
-      if ($pst -in $Rodando) { Add-Painel 'obs' 'run' $m.title "Pipeline rodando  ·  $($info.Eta)" $stat $info.Prog $info.Eta $m.web_url "mw$($m.id)" $est $m.project_id }
-      elseif (-not $jaAcao) { Add-Painel 'obs' 'mr' $m.title "Meu MR  ·  $rotMr  ·  $($m.user_notes_count) coment.$apr" $stat $null '' $m.web_url "mw$($m.id)" $est $m.project_id }
+      elseif ($pst -eq 'failed') { Add-Painel 'acao' 'fail' $m.Titulo "Pipeline: $($info.Q)$(if ($info.Jobs) { '  ·  ' + $info.Jobs })" $stat $null '' $info.Url "mr$($m.id)" $est $m.Proj }
+      elseif ($st -in 'conflict', 'need_rebase') { Add-Painel 'acao' 'fail' $m.Titulo "Merge: $rotMr" $stat $null '' $m.Url "mr$($m.id)" $est $m.Proj }
+      elseif ($st -eq 'mergeable') { Add-Painel 'acao' 'ok' $m.Titulo "Pronto para merge$apr" $stat $null '' $m.Url "mr$($m.id)" $est $m.Proj }
+      if ($pst -in $Rodando) { Add-Painel 'obs' 'run' $m.Titulo "Pipeline rodando  ·  $($info.Eta)" $stat $info.Prog $info.Eta $m.Url "mw$($m.id)" $est $m.Proj }
+      elseif (-not $jaAcao) { Add-Painel 'obs' 'mr' $m.Titulo "Meu MR  ·  $rotMr  ·  $($m.Comentarios) coment.$apr" $stat $null '' $m.Url "mw$($m.id)" $est $m.Proj }
       $rotMeu = if ($mud) { (@(if ($pedem.Count) { "alterações pedidas por $($pedem -join ', ')" }; if ($thr) { "$thr thread(s) aberta(s)" }) -join '  ·  ') } else { $StatusMr[$st] ?? $st }
-      $meus += [pscustomobject]@{ T = "$($m.title)  ·  $rotMeu  ·  $($m.user_notes_count) coment.$apr"; U = $m.web_url; C = $cor }
+      $meus += [pscustomobject]@{ T = "$($m.Titulo)  ·  $rotMeu  ·  $($m.Comentarios) coment.$apr"; U = $m.Url; C = $cor }
     }
-    $Sh.Meus = $meus; $E.MrProjs = @($mm | ForEach-Object { $_.project_id })
+    $Sh.Meus = $meus; $E.MrProjs = @($mm | ForEach-Object { $_.Proj })
 
     # 4) Pipelines meus (branches) e da principal, por projeto
     if ($primeira -or $E.n % 30 -eq 0) { Descobrir }
     $desde = (Get-Date).ToUniversalTime().AddHours(-$C.JanelaHoras).ToString('yyyy-MM-ddTHH:mm:ssZ')
     $E.MeusShas = @{}; $E.Merges = @{}
     try {
-      foreach ($mg in @(Api "/merge_requests?scope=created_by_me&state=merged&updated_after=$desde&per_page=50")) {
-        foreach ($cs in @($mg.merge_commit_sha, $mg.squash_commit_sha, $mg.sha)) { if ($cs) { $E.MeusShas[[string]$cs] = 1 } }
-        $ms = @($mg.merge_commit_sha, $mg.squash_commit_sha, $mg.sha) | Where-Object { $_ } | Select-Object -First 1
-        if ($ms) { $E.Merges["$($mg.project_id)|$ms"] = [pscustomobject]@{ P = $mg.project_id; Ref = [string]$mg.target_branch; Sha = [string]$ms } }
+      foreach ($mg in @(P-MescladosDesde $desde)) {
+        foreach ($cs in $mg.Shas) { $E.MeusShas[[string]$cs] = 1 }
+        $ms = @($mg.Shas)[0]
+        if ($ms) { $E.Merges["$($mg.Proj)|$ms"] = [pscustomobject]@{ P = $mg.Proj; Ref = [string]$mg.Destino; Sha = [string]$ms } }
       }
     } catch { Log "merges recentes: $($_.Exception.Message)" }
     foreach ($p in $(if ($Sh.Mon.Pipelines) { $E.Projetos } else { @() })) {
       try {
         $nm = Nome-Proj $p
-        $pls = @(Api "/projects/$p/pipelines?username=$User&updated_after=$desde&per_page=30" | Where-Object { $_.ref -notlike 'refs/merge-requests/*' } | Sort-Object id)
+        $pls = @(P-PipelinesMeus $p $User $desde | Sort-Object Id)
         foreach ($pl in $pls) {
           if ($E.MeusShas[[string]$pl.sha]) { continue }   # deploy de merge meu: tratado abaixo
           if ($E.Coberto["$p|$($pl.ref)"]) { continue }   # já coberto pelo pipeline do MR
@@ -312,7 +307,7 @@ $Motor = {
           Tratar-Pipeline $pl $p "$nm · $($pl.ref)" "$p|$($pl.ref)" $primeira 'Pipeline'
         }
         if ($C.AvisarPrincipal -and $E.Branch[$p]) {
-          $pm = @(Api "/projects/$p/pipelines?ref=$([uri]::EscapeDataString($E.Branch[$p]))&per_page=1") | Select-Object -First 1
+          $pm = P-PipelinesDaRef $p $E.Branch[$p] 1 | Select-Object -First 1
           if ($pm -and -not $E.MeusShas[[string]$pm.sha]) { Tratar-Pipeline $pm $p "$nm · $($E.Branch[$p]) (principal)" "main|$p" $primeira 'Pipeline da principal' }
         }
       } catch { Log "pipelines $p falhou: $($_.Exception.Message)" }
@@ -321,12 +316,12 @@ $Motor = {
     foreach ($dp in @($(if ($Sh.Mon.Pipelines) { $E.Merges.Values } else { @() }))) {
       try {
         $pj = [int]$dp.P; $rf = $dp.Ref
-        $pd = @(Api "/projects/$pj/pipelines?sha=$($dp.Sha)&ref=$([uri]::EscapeDataString($rf))&per_page=1") | Select-Object -First 1
+        $pd = P-PipelineDoCommit $pj $dp.Sha $rf
         if (-not $pd) { continue }
         $rk = "dep|$pj|$rf|$($dp.Sha)"
         Tratar-Pipeline $pd $pj "$(Nome-Proj $pj) · $rf (deploy)" $rk $primeira 'Deploy'
         if ($pd.status -eq 'failed') {   # um pipeline mais novo que passou na branch resolve a pendência
-          $ult = @(Api "/projects/$pj/pipelines?ref=$([uri]::EscapeDataString($rf))&per_page=1") | Select-Object -First 1
+          $ult = P-PipelinesDaRef $pj $rf 1 | Select-Object -First 1
           if ($ult -and $ult.id -gt $pd.id -and $ult.status -eq 'success') { $E.Atual.Remove($rk); $E.Info.Remove($rk) }
         }
       } catch { Log "deploy $($dp.P) falhou: $($_.Exception.Message)" }
@@ -340,16 +335,15 @@ $Motor = {
     # issues (atribuídas a mim / criadas por mim), a cada 3 ciclos
     if ($Sh.Mon.Issues) {
       if ($primeira -or $E.n % 3 -eq 0) {
-        try { $E.IssA = @(Api '/issues?scope=assigned_to_me&state=opened&per_page=20'); $E.IssC = @(Api '/issues?scope=created_by_me&state=opened&per_page=20') } catch { Log "issues: $($_.Exception.Message)" }
+        try { $E.IssA = @(P-Issues 'atribuidas'); $E.IssC = @(P-Issues 'criadas') } catch { Log "issues: $($_.Exception.Message)" }
       }
-      $raiz = $C.Base -replace '/api/v4$', ''
-      foreach ($gp in @($E.IssA | Group-Object project_id)) {
-        $its = @($gp.Group); $pj = $its[0].project_id
-        Add-Painel 'acao' 'info' "Issues atribuídas a você · $(Nome-Proj $pj) ($($its.Count))" (($its | Select-Object -First 3 | ForEach-Object { "#$($_.iid) $($_.title)" }) -join "`n") @() $null '' "$raiz/dashboard/issues?assignee_username=$User&state=opened" "issA$pj" "$($its.Count)" $pj
+      foreach ($gp in @($E.IssA | Group-Object Proj)) {
+        $its = @($gp.Group); $pj = $its[0].Proj
+        Add-Painel 'acao' 'info' "Issues atribuídas a você · $(Nome-Proj $pj) ($($its.Count))" (($its | Select-Object -First 3 | ForEach-Object { "#$($_.Num) $($_.Titulo)" }) -join "`n") @() $null '' (P-UrlIssues 'atribuidas' $User) "issA$pj" "$($its.Count)" $pj
       }
-      foreach ($gp in @($E.IssC | Group-Object project_id)) {
-        $its = @($gp.Group); $pj = $its[0].project_id
-        Add-Painel 'obs' 'info' "Issues que você criou · $(Nome-Proj $pj) ($($its.Count))" (($its | Select-Object -First 3 | ForEach-Object { "#$($_.iid) $($_.title)" }) -join "`n") @() $null '' "$raiz/dashboard/issues?author_username=$User&state=opened" "issC$pj" "$($its.Count)" $pj
+      foreach ($gp in @($E.IssC | Group-Object Proj)) {
+        $its = @($gp.Group); $pj = $its[0].Proj
+        Add-Painel 'obs' 'info' "Issues que você criou · $(Nome-Proj $pj) ($($its.Count))" (($its | Select-Object -First 3 | ForEach-Object { "#$($_.Num) $($_.Titulo)" }) -join "`n") @() $null '' (P-UrlIssues 'criadas' $User) "issC$pj" "$($its.Count)" $pj
       }
     }
     $Sh.Projetos = @($E.Projetos | ForEach-Object { [pscustomobject]@{ Id = $_; N = $E.Nomes[$_] } })
@@ -363,7 +357,7 @@ $Motor = {
   while (-not $Sh.Parar) {
     if ($espera -le 0 -or $Sh.Agora) {
       $Sh.Agora = $false; $Sh.Carregando = $true
-      try { if (-not $User) { $User = (Api '/user').username }; Ciclo $primeira; $primeira = $false; $falhas = 0; $Sh.Erro = '' }
+      try { if (-not $User) { $User = (P-Usuario).Login }; Ciclo $primeira; $primeira = $false; $falhas = 0; $Sh.Erro = '' }
       catch { $falhas++; $Sh.Erro = "$($_.Exception.Message)"; Log "erro ($falhas): $($_.Exception.Message)"; if ($C.Once) { $Sh.Versao++; break } }
       $Sh.Falhas = $falhas; if (-not $Sh.Erro) { $Sh.Ultima = Get-Date }; $Sh.Carregando = $false; $Sh.Versao = $Sh.Versao + 1
       if ($C.Once -and $E.n -ge 2) { break }

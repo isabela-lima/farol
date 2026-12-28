@@ -6,6 +6,10 @@ Issues and pull requests are welcome, in English or Portuguese.
 You need Windows 10/11, PowerShell 7, the BurntToast module and a GitLab personal token with the `read_api` scope.
 Set `GITLAB_URL` and `GITLAB_TOKEN` in your environment to run the app from the source folder.
 
+## Providers
+Everything that knows the GitLab API lives in `provedores/gitlab.ps1`. The app only calls its `P-*` functions.
+A new service implements the same functions and returns the same fields; the contract is at the top of that file.
+
 ## Before opening a pull request
 - Keep it small: one fix or feature per pull request.
 - Run `pwsh -File .\gitlab-notify.ps1 -Once`. It must end with `erro=''`.
