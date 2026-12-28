@@ -1,0 +1,20 @@
+# Contributing
+
+Issues and pull requests are welcome, in English or Portuguese.
+
+## Setup
+You need Windows 10/11, PowerShell 7, the BurntToast module and a GitLab personal token with the `read_api` scope.
+Set `GITLAB_URL` and `GITLAB_TOKEN` in your environment to run the app from the source folder.
+
+## Before opening a pull request
+- Keep it small: one fix or feature per pull request.
+- Run `pwsh -File .\gitlab-notify.ps1 -Once`. It must end with `erro=''`.
+- For notification changes, run `pwsh -File .\gitlab-notify.ps1 -Teste`.
+- Say what you tested and what you did not.
+- CI checks syntax and PSScriptAnalyzer errors.
+
+## Rules
+- The app only reads from the GitLab API. Do not add calls that write.
+- Never commit tokens, `config.json`, logs, internal addresses or names of people and projects.
+- PowerShell variable names are case-insensitive: `$S` and `$s` are the same variable.
+- Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/).
