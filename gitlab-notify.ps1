@@ -476,8 +476,12 @@ if ($Once) {
 }
 
 $mutex = [Threading.Mutex]::new($false, 'Local\gitlab-notify')
+# aberto pelo iniciar.cmd: guarda o conhost da tarefa, para encerrar junto quando a tarefa for parada
+$Janela = $null
+try { $pai = (Get-Process -Id $PID).Parent; if ($pai.Name -eq 'cmd' -and $pai.Parent.Name -eq 'conhost') { $Janela = $pai.Parent; [void]$Janela.Handle } } catch {}
+if ($env:FAROL_TAREFA -and -not $Janela) { exit 0 }   # tarefa parada durante a espera do iniciar.cmd: não reabre
 # espera a instância anterior terminar (reinício da tarefa); se ela caiu sem liberar, a trava já é nossa
-try { $livre = $mutex.WaitOne(10000) } catch [Threading.AbandonedMutexException] { $livre = $true }
+try { $livre = $mutex.WaitOne(60000) } catch [Threading.AbandonedMutexException] { $livre = $true }
 if (-not $livre) { Write-Host 'Já existe uma instância rodando.'; exit }
 
 Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing, System.Drawing.Primitives, System.ComponentModel.Primitives, System.Runtime, System.Collections -TypeDefinition @"
@@ -888,9 +892,6 @@ function Start-Motor {
   [void]$p.AddScript($Motor.ToString()).AddArgument($Sh).AddArgument($Cfg)
   [void]$p.BeginInvoke(); $script:Motor_ps = $p
 }
-# aberto pelo iniciar.cmd: guarda o conhost da tarefa, para encerrar junto quando a tarefa for parada
-$Janela = $null
-try { $pai = (Get-Process -Id $PID).Parent; if ($pai.Name -eq 'cmd' -and $pai.Parent.Name -eq 'conhost') { $Janela = $pai.Parent; [void]$Janela.Handle } } catch {}
 $verUI = -1; $avisouOff = $false; $silAnterior = $null
 $timer = [Windows.Forms.Timer]::new(); $timer.Interval = 1000
 $timer.add_Tick({
