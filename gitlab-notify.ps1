@@ -40,7 +40,7 @@ $Motor = {
   function Idade($h) { if ($h -lt 1) { '<1 h' } elseif ($h -lt 48) { "$([int]$h) h" } else { "$([int]($h / 24)) d" } }
   function Horas($iso) { ((Get-Date).ToUniversalTime() - ([datetime]$iso).ToUniversalTime()).TotalHours }
 
-  $StatusMr = @{ mergeable='pronto p/ merge'; ci_must_pass='aguardando CI'; not_approved='falta aprovação'; conflict='conflito'
+  $StatusMr = @{ mergeable='pronto p/ merge'; aguardando_review='aguardando review'; ci_must_pass='aguardando CI'; not_approved='falta aprovação'; conflict='conflito'
                  need_rebase='precisa rebase'; discussions_not_resolved='discussões abertas'; draft_status='draft'
                  checking='verificando'; unchecked='verificando'; blocked_status='bloqueado' }
   $Rodando = 'running', 'pending', 'created', 'preparing', 'waiting_for_resource', 'scheduled'
@@ -234,14 +234,8 @@ $Motor = {
           }
         } catch { Log "notas $($m.Num): $($_.Exception.Message)" }
       }
-      # status de merge
-      $st = $m.Merge; $ps = $E.MrSt[$m.id]; $E.MrSt[$m.id] = $st
-      if ($ps -and $ps -ne $st -and -not $primeira) {
-        if ($st -eq 'mergeable') { Aviso 'MR pronto para merge' $m.Titulo $m.Url }
-        elseif ($st -in 'conflict', 'need_rebase') { Aviso ($st -eq 'conflict' ? 'MR com conflito' : 'MR precisa de rebase') $m.Titulo $m.Url }
-      }
       # aprovações e pedidos de mudança
-      $apr = ''; $pedem = @(); $thr = 0
+      $apr = ''; $pedem = @(); $falta = @(); $thr = 0
       try {
         $nomes = @(P-Aprovadores $m)
         $pa = $E.Aprov[$m.id]; $E.Aprov[$m.id] = $nomes.Count
@@ -250,6 +244,7 @@ $Motor = {
         foreach ($rw in @(P-Revisoes $m)) {
           $k = "$($m.id)|$($rw.Login)"; $pr = $E.RevSt[$k]; $E.RevSt[$k] = $rw.Estado
           if ($rw.Estado -eq 'requested_changes') { $pedem += $rw.Nome }
+          if ($rw.Estado -in 'unreviewed', 'review_started') { $falta += $rw.Nome }
           if ($pr -and $pr -ne $rw.Estado -and -not $primeira) {
             if ($rw.Estado -eq 'requested_changes') { Aviso 'Pediram mudanças no seu MR' "$($rw.Nome)`n$($m.Titulo)" $m.Url }
             elseif ($rw.Estado -eq 'reviewed') { Aviso 'MR revisado' "$($rw.Nome) revisou`n$($m.Titulo)" $m.Url }
@@ -257,6 +252,16 @@ $Motor = {
         }
         if ($m.Comentarios -gt 0) { $thr = P-ThreadsAbertas $m }
       } catch { Log "aprovações $($m.Num): $($_.Exception.Message)" }
+      # status de merge
+      $st = $m.Merge
+      # sem aprovação obrigatória o serviço libera o merge antes do review; aqui ele ainda não está pronto
+      $aguarda = $st -eq 'mergeable' -and $falta.Count -and -not $apr
+      if ($aguarda) { $st = 'aguardando_review' }
+      $ps = $E.MrSt[$m.id]; $E.MrSt[$m.id] = $st
+      if ($ps -and $ps -ne $st -and -not $primeira) {
+        if ($st -eq 'mergeable') { Aviso 'MR pronto para merge' $m.Titulo $m.Url }
+        elseif ($st -in 'conflict', 'need_rebase') { Aviso ($st -eq 'conflict' ? 'MR com conflito' : 'MR precisa de rebase') $m.Titulo $m.Url }
+      }
       # pipeline do MR (último, de qualquer autor)
       $cor = '#8A8A8A'; $pl = $null
       if ($Sh.Mon.Pipelines) {
@@ -267,19 +272,19 @@ $Motor = {
       }
       # painel: um item por MR
       $info = if ($pl) { $E.Info["mr|$($m.id)"] } else { $null }; $pst = if ($pl) { [string]$pl.status } else { '' }
-      $stat = if ($info) { $info.Stat } else { @() }; $rotMr = $StatusMr[$st] ?? $st; $est = "$st|$pst|$($pl.id)|$($m.Comentarios)"
+      $stat = if ($info) { $info.Stat } else { @() }; $rotMr = $StatusMr[$st] ?? $st; $num = "!$($m.Num)  ·  "; $est = "$st|$pst|$($pl.id)|$($m.Comentarios)"
       $mud = $pedem.Count -gt 0 -or $thr -gt 0
       if ($mud) { $est = "$est|$($pedem -join ',')|$thr"; $jaAcao = $true }
       else { $jaAcao = ($pst -eq 'failed') -or ($st -in 'conflict', 'need_rebase', 'mergeable') }
       if ($mud) {
         $partes = @(); if ($pedem.Count) { $partes += "Alterações pedidas por $($pedem -join ', ')" }; if ($thr) { $partes += "$thr thread(s) aberta(s)" }; if ($pst -eq 'failed') { $partes += 'pipeline falhou' }
-        Add-Painel 'acao' 'chg' $m.Titulo ($partes -join '  ·  ') $stat $null '' $m.Url "mr$($m.id)" $est $m.Proj
+        Add-Painel 'acao' 'chg' $m.Titulo ("$num$($partes -join '  ·  ')") $stat $null '' $m.Url "mr$($m.id)" $est $m.Proj
       }
-      elseif ($pst -eq 'failed') { Add-Painel 'acao' 'fail' $m.Titulo "Pipeline: $($info.Q)$(if ($info.Jobs) { '  ·  ' + $info.Jobs })" $stat $null '' $info.Url "mr$($m.id)" $est $m.Proj }
-      elseif ($st -in 'conflict', 'need_rebase') { Add-Painel 'acao' 'fail' $m.Titulo "Merge: $rotMr" $stat $null '' $m.Url "mr$($m.id)" $est $m.Proj }
-      elseif ($st -eq 'mergeable') { Add-Painel 'acao' 'ok' $m.Titulo "Pronto para merge$apr" $stat $null '' $m.Url "mr$($m.id)" $est $m.Proj }
-      if ($pst -in $Rodando) { Add-Painel 'obs' 'run' $m.Titulo "Pipeline rodando  ·  $($info.Eta)" $stat $info.Prog $info.Eta $m.Url "mw$($m.id)" $est $m.Proj }
-      elseif (-not $jaAcao) { Add-Painel 'obs' 'mr' $m.Titulo "Meu MR  ·  $rotMr  ·  $($m.Comentarios) coment.$apr" $stat $null '' $m.Url "mw$($m.id)" $est $m.Proj }
+      elseif ($pst -eq 'failed') { Add-Painel 'acao' 'fail' $m.Titulo "${num}Pipeline: $($info.Q)$(if ($info.Jobs) { '  ·  ' + $info.Jobs })" $stat $null '' $info.Url "mr$($m.id)" $est $m.Proj }
+      elseif ($st -in 'conflict', 'need_rebase') { Add-Painel 'acao' 'fail' $m.Titulo "${num}Merge: $rotMr" $stat $null '' $m.Url "mr$($m.id)" $est $m.Proj }
+      elseif ($st -eq 'mergeable') { Add-Painel 'acao' 'ok' $m.Titulo "${num}Pronto para merge$apr" $stat $null '' $m.Url "mr$($m.id)" $est $m.Proj }
+      if ($pst -in $Rodando) { Add-Painel 'obs' 'run' $m.Titulo "${num}Pipeline rodando  ·  $($info.Eta)" $stat $info.Prog $info.Eta $m.Url "mw$($m.id)" $est $m.Proj }
+      elseif (-not $jaAcao) { Add-Painel 'obs' 'mr' $m.Titulo "$num$($aguarda ? "Aguardando review de $($falta -join ', ')" : "Meu MR  ·  $rotMr")  ·  $($m.Comentarios) coment.$apr" $stat $null '' $m.Url "mw$($m.id)" $est $m.Proj }
       $rotMeu = if ($mud) { (@(if ($pedem.Count) { "alterações pedidas por $($pedem -join ', ')" }; if ($thr) { "$thr thread(s) aberta(s)" }) -join '  ·  ') } else { $StatusMr[$st] ?? $st }
       $meus += [pscustomobject]@{ T = "$($m.Titulo)  ·  $rotMeu  ·  $($m.Comentarios) coment.$apr"; U = $m.Url; C = $cor }
     }
