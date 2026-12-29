@@ -10,6 +10,10 @@ Set `GITLAB_URL` and `GITLAB_TOKEN` in your environment to run the app from the 
 Everything that knows the GitLab API lives in `provedores/gitlab.ps1`. The app only calls its `P-*` functions.
 A new service implements the same functions and returns the same fields; the contract is at the top of that file.
 
+GitHub (`provedores/github.ps1`) is experimental. It is read-only and needs a fine-grained token with read access to Metadata, Pull requests, Actions, Issues and Contents. There are no notifications or mentions, and unresolved threads are not counted.
+To try a provider without the tray (PowerShell 7 on any OS): `pwsh -File ./testar-provedor.ps1 -Servico github`.
+To use it in the app, set `"Servico": "github"` in `config.json` and define `GITHUB_TOKEN`.
+
 ## Before opening a pull request
 - Keep it small: one fix or feature per pull request.
 - Run `pwsh -File .\gitlab-notify.ps1 -Once`. It must end with `erro=''`.

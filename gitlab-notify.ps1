@@ -14,7 +14,7 @@ $Cfg = @{
   SemToast = @('review_submitted')                     # To-Dos que aparecem no menu mas não geram toast
   ToastInicio = $false; ToastMergeado = $false; ToastDemorando = $false     # $true = volta a avisar MR mergeado/fechado e pipeline demorando
   Log = (Join-Path $PSScriptRoot 'gitlab-notify.log'); EstadoArq = (Join-Path $PSScriptRoot 'estado.json'); Once = [bool]$Once
-  Provedor = (Join-Path $PSScriptRoot 'provedores\gitlab.ps1')   # de onde vêm os dados
+  Servico = 'gitlab'                                  # ou 'github' (experimental)
 }
 $MaxToasts      = 3               # acima disso, vira 1 toast-resumo
 $HorarioAvisos  = ''              # ex.: '08:00-19:00' (fora disso os avisos ficam retidos). Vazio = sempre
@@ -24,10 +24,18 @@ $SoDiasUteis    = $false          # $true = fora de seg-sex os avisos ficam reti
 #   { "Intervalo": 90, "ProjetosIgnorar": [123], "Apelidos": { "1950": "minha UI" }, "SucessoSempre": true }
 $ArqCfg = Join-Path $PSScriptRoot 'config.json'
 if (Test-Path $ArqCfg) { try { (Get-Content $ArqCfg -Raw | ConvertFrom-Json -AsHashtable).GetEnumerator() | ForEach-Object { $Cfg[$_.Key] = $_.Value } } catch { Write-Host "config.json inválido: $($_.Exception.Message)" } }
+if ($Cfg.Servico -eq 'github') {
+  if (-not $Cfg.Base -or $Cfg.Base -like '*/api/v4') { $Cfg.Base = 'https://api.github.com' }
+  $NomeServico = 'GitHub'; $Raiz = 'https://github.com'; $UrlPendencias = "$Raiz/pulls"; $VarToken = 'GITHUB_TOKEN'
+  $AjudaToken = 'token fine-grained com permissões de leitura'
+} else {
+  $NomeServico = 'GitLab'; $Raiz = $Cfg.Base -replace '/api/v4$', ''; $UrlPendencias = $Raiz + '/dashboard/todos'; $VarToken = 'GITLAB_TOKEN'
+  $AjudaToken = 'token pessoal com escopo read_api'
+}
+$Cfg.Provedor = Join-Path $PSScriptRoot "provedores\$($Cfg.Servico).ps1"   # de onde vêm os dados
+if (-not (Test-Path $Cfg.Provedor)) { Write-Host "Serviço desconhecido em config.json: $($Cfg.Servico)"; exit 2 }
 if (-not $Cfg.Base) { Write-Host 'Endereço do GitLab não configurado. Rode instalar.ps1 (ou defina GITLAB_URL).'; exit 2 }
-if (-not $env:GITLAB_TOKEN) { Write-Host 'Defina a variável de ambiente GITLAB_TOKEN (token pessoal do GitLab com escopo read_api). Rode instalar.ps1.'; exit 2 }
-$Raiz = $Cfg.Base -replace '/api/v4$', ''
-
+if (-not [Environment]::GetEnvironmentVariable($VarToken)) { Write-Host "Defina a variável de ambiente $VarToken ($AjudaToken)."; exit 2 }
 # ======================= MOTOR (roda em thread de fundo) =======================
 $Motor = {
   param($Sh, $C)
@@ -315,7 +323,7 @@ $Motor = {
     # deploy: o pipeline do commit de cada merge meu (mesmo que já exista pipeline mais novo na branch)
     foreach ($dp in @($(if ($Sh.Mon.Pipelines) { $E.Merges.Values } else { @() }))) {
       try {
-        $pj = [int]$dp.P; $rf = $dp.Ref
+        $pj = $dp.P; $rf = $dp.Ref
         $pd = P-PipelineDoCommit $pj $dp.Sha $rf
         if (-not $pd) { continue }
         $rk = "dep|$pj|$rf|$($dp.Sha)"
@@ -421,7 +429,7 @@ function Enviar-Toast($titulo, $texto, $url) {
   $tp = Tipo-Toast $titulo
   $img = New-BTImage -Source (Logo $tp.C $tp.S) -AppLogoOverride
   $linhas = @("$($tp.E)  $titulo") + @(([string]$texto) -split "`n" | Select-Object -First 3)
-  $b = New-BTBinding -Children ($linhas | ForEach-Object { New-BTText -Text $_ }) -AppLogoOverride $img -Attribution 'Farol · GitLab'
+  $b = New-BTBinding -Children ($linhas | ForEach-Object { New-BTText -Text $_ }) -AppLogoOverride $img -Attribution "Farol · $NomeServico"
   $p = @{ Visual = (New-BTVisual -BindingGeneric $b) }
   if ($url) {
     $p.Launch = $url; $p.ActivationType = 'Protocol'
@@ -432,7 +440,7 @@ function Enviar-Toast($titulo, $texto, $url) {
 function Despachar($lote) {
   $lote = @($lote); if ($lote.Count -eq 0) { return }
   if ($lote.Count -le $MaxToasts) { foreach ($a in $lote) { Enviar-Toast $a.T $a.X $a.U } }
-  else { Enviar-Toast "Farol: $($lote.Count) novidades" (($lote | ForEach-Object { "$($_.T): $($_.X -replace "`n.*",'')" }) -join "`n") "$Raiz/dashboard/todos" }
+  else { Enviar-Toast "Farol: $($lote.Count) novidades" (($lote | ForEach-Object { "$($_.T): $($_.X -replace "`n.*",'')" }) -join "`n") $UrlPendencias }
 }
 
 if ($Teste) {
@@ -548,7 +556,7 @@ function Estado {
 }
 function Texto-Resumo {
   $e = Estado; $l = [Collections.Generic.List[string]]::new()
-  $l.Add("GitLab — $(Get-Date -f 'dd/MM HH:mm')")
+  $l.Add("$NomeServico — $(Get-Date -f 'dd/MM HH:mm')")
   if ($e.Falhos.Count) { $l.Add('Pipelines com falha:'); $e.Falhos | ForEach-Object { $l.Add("- $($_.T)") } }
   if (@($Sh.Meus).Count) { $l.Add('Meus MRs abertos:'); $Sh.Meus | ForEach-Object { $l.Add("- $($_.T)") } }
   if ($e.Rev.Count) { $l.Add('Para revisar:'); $e.Rev | ForEach-Object { $l.Add("- $($_.T)") } }
@@ -568,7 +576,7 @@ function Add-Secao($m, $titulo, $itens, $corPadrao, $fg, $cinza) {
     $e.Image = Ponto ($i.C ?? $corPadrao); $e.add_Click({ param($s, $a) Start-Process $s.Tag })
     [void]$m.Items.Add($e)
   }
-  if ($itens.Count -gt 8) { $mais = [Windows.Forms.ToolStripLabel]::new("+ $($itens.Count - 8) ...  (abra no GitLab)"); $mais.ForeColor = $cinza; $mais.Padding = [Windows.Forms.Padding]::new(24, 0, 6, 2); [void]$m.Items.Add($mais) }
+  if ($itens.Count -gt 8) { $mais = [Windows.Forms.ToolStripLabel]::new("+ $($itens.Count - 8) ...  (abra no $NomeServico)"); $mais.ForeColor = $cinza; $mais.Padding = [Windows.Forms.Padding]::new(24, 0, 6, 2); [void]$m.Items.Add($mais) }
 }
 function Add-Acao($m, $texto, $fg, $acao) {
   $e = [Windows.Forms.ToolStripMenuItem]::new($texto); $e.ForeColor = $fg; $e.Padding = [Windows.Forms.Padding]::new(2, 4, 2, 4); $e.add_Click($acao); [void]$m.Items.Add($e)
@@ -599,7 +607,7 @@ function Atualizar-Tray {
   $m.Items.Clear()
 
   $aviso = $null
-  if ($semConexao) { $aviso = 'Sem conexão com o GitLab (VPN/rede?)' }
+  if ($semConexao) { $aviso = "Sem conexão com o $NomeServico (VPN/rede?)" }
   elseif ($quieto -and (Get-Date) -lt $Soneca) { $aviso = "🔕 Avisos silenciados até $($Soneca.ToString('HH:mm'))" }
   elseif ($quieto) { $aviso = '🔕 Fora do horário: avisos retidos' }
   if ($aviso) { $of = [Windows.Forms.ToolStripLabel]::new($aviso); $of.ForeColor = $cinza; $of.Padding = [Windows.Forms.Padding]::new(6, 6, 6, 4); [void]$m.Items.Add($of) }
@@ -626,7 +634,7 @@ function Atualizar-Tray {
     Add-Acao $m 'Silenciar por 1 h' $fg { $script:Soneca = (Get-Date).AddHours(1); Atualizar-Tray }
     Add-Acao $m 'Silenciar por 3 h' $fg { $script:Soneca = (Get-Date).AddHours(3); Atualizar-Tray }
   }
-  Add-Acao $m 'Abrir To-Dos no GitLab' $fg { Start-Process "$Raiz/dashboard/todos" }
+  Add-Acao $m "Abrir pendências no $NomeServico" $fg { Start-Process $UrlPendencias }
   Add-Acao $m 'Abrir log' $fg { Start-Process notepad.exe $Cfg.Log }
   Add-Acao $m 'Sair' $fg { $Sh.Parar = $true; $ni.Visible = $false; [Windows.Forms.Application]::Exit() }
 }
@@ -765,7 +773,7 @@ function Situacao {
   $falhas = @($its | Where-Object { $_.Sec -eq 'acao' -and $_.Ic -eq 'fail' }).Count
   $acao = @($its | Where-Object { $_.Sec -eq 'acao' }).Count; $run = @($its | Where-Object { $_.Ic -eq 'run' }).Count
   if ($Sh.Versao -eq 0) { return @{ T = 'Carregando…'; C = '#8A8A8A' } }
-  if ($Sh.Falhas -ge 1) { return @{ T = 'Sem conexão com o GitLab'; C = '#8A8A8A' } }
+  if ($Sh.Falhas -ge 1) { return @{ T = "Sem conexão com o $NomeServico"; C = '#8A8A8A' } }
   $partes = @(); if ($acao) { $partes += "$acao para você" }; if ($run) { $partes += "$run rodando" }
   $cor = if ($falhas) { '#E5484D' } elseif ($run) { '#FFB020' } elseif ($acao) { '#4A90E2' } else { '#3DBE7B' }
   @{ T = $(if ($partes) { $partes -join '  ·  ' } else { 'Tudo em dia' }); C = $cor }
@@ -786,7 +794,7 @@ function Pintar-Vazio($ctl, $e) {
 }
 function Nova-Vazio($larg) {
   $n = @($Sh.Projetos | Where-Object { $_ }).Count
-  $txt = if (-not $Sh.Ultima) { @{ T = 'Carregando…'; D = 'Buscando seus projetos no GitLab' } }
+  $txt = if (-not $Sh.Ultima) { @{ T = 'Carregando…'; D = "Buscando seus projetos no $NomeServico" } }
          elseif ($busca.Text.Trim()) { @{ T = 'Nada encontrado'; D = 'Tente outro termo' } }
          elseif (@($Sh.Painel | Where-Object { $_ }).Count) { @{ T = 'Tudo dispensado'; D = 'Volta a aparecer quando mudar' } }
          else { @{ T = 'Nada pendente'; D = "$n projeto(s) monitorado(s)" } }
@@ -844,7 +852,7 @@ $abas.add_MouseClick({ param($s, $e)
   if ($AbaOverflow -and $e.X -gt $s.Width - 40) { $dx = if ($e.X -lt $s.Width - 20) { -120 } else { 120 }; $script:AbaOff = [Math]::Max(0, $AbaOff + $dx); $s.Invalidate(); return }
   foreach ($r in $AbaRects) { if ($e.X -ge $r.X -and $e.X -le ($r.X + $r.W)) { $script:AbaSel = $r.Id; Montar-Painel; break } }
 })
-$form = [Windows.Forms.Form]::new(); $form.Text = 'GitLab'; $form.Size = [Drawing.Size]::new(420, 120); $form.StartPosition = 'Manual'
+$form = [Windows.Forms.Form]::new(); $form.Text = $NomeServico; $form.Size = [Drawing.Size]::new(420, 120); $form.StartPosition = 'Manual'
 $form.ShowInTaskbar = $false; $form.FormBorderStyle = 'None'; $form.KeyPreview = $true; $form.TopMost = $true; $form.Font = [Drawing.Font]::new('Segoe UI', 9)
 $barra = [GlLinha]::new(); $barra.Dock = 'Top'; $barra.Height = 48
 $barra.add_Paint({ param($s, $e) Pintar-Cabecalho $s $e })
@@ -913,12 +921,12 @@ $timer.add_Tick({
     $quieto = Silenciado
     if ($lote.Count) { if ($quieto) { $Pend.AddRange($lote) } else { Despachar $lote } }
     if (-not $quieto -and $Pend.Count) {
-      if ($Pend.Count -le $MaxToasts) { Despachar $Pend.ToArray() } else { Enviar-Toast "🔕 $($Pend.Count) avisos enquanto silenciado" (($Pend | ForEach-Object { "$($_.T): $($_.X -replace "`n.*",'')" }) -join "`n") "$Raiz/dashboard/todos" }
+      if ($Pend.Count -le $MaxToasts) { Despachar $Pend.ToArray() } else { Enviar-Toast "🔕 $($Pend.Count) avisos enquanto silenciado" (($Pend | ForEach-Object { "$($_.T): $($_.X -replace "`n.*",'')" }) -join "`n") $UrlPendencias }
       $Pend.Clear()
     }
     # conexão
-    if ($Sh.Falhas -ge 5 -and -not $avisouOff) { Enviar-Toast 'GitLab inacessível' 'Verifique VPN/rede/token. Tentando de novo.' $null; $script:avisouOff = $true }
-    elseif ($Sh.Falhas -eq 0 -and $avisouOff) { Enviar-Toast 'GitLab voltou' 'Notificações retomadas.' $null; $script:avisouOff = $false }
+    if ($Sh.Falhas -ge 5 -and -not $avisouOff) { Enviar-Toast "$NomeServico inacessível" 'Verifique VPN/rede/token. Tentando de novo.' $null; $script:avisouOff = $true }
+    elseif ($Sh.Falhas -eq 0 -and $avisouOff) { Enviar-Toast "$NomeServico voltou" 'Notificações retomadas.' $null; $script:avisouOff = $false }
     # redesenha quando há dado novo ou mudou o silêncio
     if ($Sh.Versao -ne $verUI -or $quieto -ne $silAnterior) { $script:verUI = $Sh.Versao; $script:silAnterior = $quieto; Atualizar-Tray; Montar-Painel }
     if ($form.Visible) { Atualizar-Rodape }
