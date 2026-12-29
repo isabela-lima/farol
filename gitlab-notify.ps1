@@ -282,7 +282,7 @@ $Motor = {
       }
       elseif ($pst -eq 'failed') { Add-Painel 'acao' 'fail' $m.Titulo "${num}Pipeline: $($info.Q)$(if ($info.Jobs) { '  ·  ' + $info.Jobs })" $stat $null '' $info.Url "mr$($m.id)" $est $m.Proj }
       elseif ($st -in 'conflict', 'need_rebase') { Add-Painel 'acao' 'fail' $m.Titulo "${num}Merge: $rotMr" $stat $null '' $m.Url "mr$($m.id)" $est $m.Proj }
-      elseif ($st -eq 'mergeable') { Add-Painel 'acao' 'ok' $m.Titulo "${num}Pronto para merge$apr" $stat $null '' $m.Url "mr$($m.id)" $est $m.Proj }
+      elseif ($st -eq 'mergeable') { Add-Painel 'acao' 'merge' $m.Titulo "${num}Pronto para merge$apr" $stat $null '' $m.Url "mr$($m.id)" $est $m.Proj }
       if ($pst -in $Rodando) { Add-Painel 'obs' 'run' $m.Titulo "${num}Pipeline rodando  ·  $($info.Eta)" $stat $info.Prog $info.Eta $m.Url "mw$($m.id)" $est $m.Proj }
       elseif (-not $jaAcao) { Add-Painel 'obs' 'mr' $m.Titulo "$num$($aguarda ? "Aguardando review de $($falta -join ', ')" : "Meu MR  ·  $rotMr")  ·  $($m.Comentarios) coment.$apr" $stat $null '' $m.Url "mw$($m.id)" $est $m.Proj }
       $rotMeu = if ($mud) { (@(if ($pedem.Count) { "alterações pedidas por $($pedem -join ', ')" }; if ($thr) { "$thr thread(s) aberta(s)" }) -join '  ·  ') } else { $StatusMr[$st] ?? $st }
@@ -293,14 +293,15 @@ $Motor = {
     # 4) Pipelines meus (branches) e da principal, por projeto
     if ($primeira -or $E.n % 30 -eq 0) { Descobrir }
     $desde = (Get-Date).ToUniversalTime().AddHours(-$C.JanelaHoras).ToString('yyyy-MM-ddTHH:mm:ssZ')
-    $E.MeusShas = @{}; $E.Merges = @{}
+    $E.MeusShas = @{}; if (-not $E.Merges) { $E.Merges = @{} }
     try {
       foreach ($mg in @(P-MescladosDesde $desde)) {
         foreach ($cs in $mg.Shas) { $E.MeusShas[[string]$cs] = 1 }
         $ms = @($mg.Shas)[0]
-        if ($ms) { $E.Merges["$($mg.Proj)|$ms"] = [pscustomobject]@{ P = $mg.Proj; Ref = [string]$mg.Destino; Sha = [string]$ms } }
+        if ($ms) { $E.Merges["$($mg.Proj)|$ms"] = [pscustomobject]@{ P = $mg.Proj; Ref = [string]$mg.Destino; Sha = [string]$ms; Num = $mg.Num; Titulo = [string]$mg.Titulo; Url = $mg.Url; Shas = @($mg.Shas) } }
       }
     } catch { Log "merges recentes: $($_.Exception.Message)" }
+    foreach ($mg in $E.Merges.Values) { foreach ($cs in $mg.Shas) { $E.MeusShas[[string]$cs] = 1 } }
     foreach ($p in $(if ($Sh.Mon.Pipelines) { $E.Projetos } else { @() })) {
       try {
         $nm = Nome-Proj $p
@@ -322,17 +323,22 @@ $Motor = {
       try {
         $pj = [int]$dp.P; $rf = $dp.Ref
         $pd = P-PipelineDoCommit $pj $dp.Sha $rf
-        if (-not $pd) { continue }
-        $rk = "dep|$pj|$rf|$($dp.Sha)"
-        Tratar-Pipeline $pd $pj "$(Nome-Proj $pj) · $rf (deploy)" $rk $primeira 'Deploy'
-        if ($pd.status -eq 'failed') {   # um pipeline mais novo que passou na branch resolve a pendência
+        $rk = "dep|$pj|$rf|$($dp.Sha)"; $num = "!$($dp.Num)  ·  "
+        if (-not $pd) { Add-Painel 'obs' 'mr' $dp.Titulo "${num}Aguardando deploy em $rf" @() $null '' $dp.Url "pp$rk" 'esperando' $pj; continue }
+        Tratar-Pipeline $pd $pj "$(Nome-Proj $pj) · !$($dp.Num) · $rf (deploy)" $rk $primeira 'Deploy'
+        $st = [string]$pd.status; $inf = $E.Info[$rk]; $est = "$st|$($pd.id)"
+        if ($st -eq 'failed') {   # um pipeline mais novo que passou na branch resolve a pendência
           $ult = P-PipelinesDaRef $pj $rf 1 | Select-Object -First 1
-          if ($ult -and $ult.id -gt $pd.id -and $ult.status -eq 'success') { $E.Atual.Remove($rk); $E.Info.Remove($rk) }
+          if ($ult -and $ult.id -gt $pd.id -and $ult.status -eq 'success') { $st = 'success'; $est = "success|$($ult.id)"; $E.Atual.Remove($rk); $E.Info.Remove($rk) }
         }
+        if ($st -eq 'success') { continue }   # subiu: o toast avisa e o item sai do painel
+        if ($st -in $Rodando) { Add-Painel 'obs' 'run' $dp.Titulo "${num}Subindo para $rf  ·  $($inf.Eta)" @() $inf.Prog $inf.Eta $inf.Url "pp$rk" $est $pj }
+        elseif ($st -eq 'failed') { Add-Painel 'acao' 'fail' $dp.Titulo "${num}Deploy em $rf falhou$(if ($inf.Jobs) { '  ·  ' + $inf.Jobs })" @() $null '' $inf.Url "pp$rk" $est $pj }
+        else { Add-Painel 'acao' 'chg' $dp.Titulo "${num}Deploy em $rf não concluído ($st)" @() $null '' $inf.Url "pp$rk" $est $pj }
       } catch { Log "deploy $($dp.P) falhou: $($_.Exception.Message)" }
     }
     foreach ($kv in @($E.Atual.GetEnumerator())) {
-      if ($kv.Key -like 'mr|*') { continue }
+      if ($kv.Key -like 'mr|*' -or $kv.Key -like 'dep|*') { continue }   # deploy de merge já está acima
       $a = $kv.Value; $inf = $E.Info[$kv.Key]
       if ($a.S -eq 'failed') { Add-Painel 'acao' 'fail' $a.N "$($inf.Q)$(if ($inf.Jobs) { '  ·  ' + $inf.Jobs })" $inf.Stat $null '' $a.U "pp$($kv.Key)" "$($a.S)|$($a.Id)" $a.P }
       elseif ($a.S -in $Rodando) { Add-Painel 'obs' 'run' $a.N "rodando  ·  $($inf.Eta)" $inf.Stat $inf.Prog $inf.Eta $a.U "pp$($kv.Key)" "$($a.S)|$($a.Id)" $a.P }
@@ -580,7 +586,7 @@ function Add-Acao($m, $texto, $fg, $acao) {
 }
 function Atualizar-Tray {
   $e = Estado; $semConexao = $Sh.Falhas -ge 2 -or ($Sh.Falhas -and -not $Sh.Ultima); $quieto = Silenciado
-  $meuAgir = @($Sh.Painel | Where-Object { $_ -and $_.Sec -eq 'acao' -and $_.Ic -in 'ok', 'chg' -and $Dispensados[$_.Key] -ne $_.Estado })
+  $meuAgir = @($Sh.Painel | Where-Object { $_ -and $_.Sec -eq 'acao' -and $_.Ic -in 'merge', 'chg' -and $Dispensados[$_.Key] -ne $_.Estado })
   if ($semConexao)          { $cor = '#8A8A8A'; $tip = 'Farol: sem conexão' }
   elseif ($e.Falhos.Count)  { $cor = '#D93025'; $tip = $e.Resumo }
   elseif ($e.Rodando.Count) { $cor = '#F29900'; $tip = $e.Resumo }
@@ -647,7 +653,7 @@ $ni.ContextMenuStrip.add_Opened({ try { [GlDwm]::Round($ni.ContextMenuStrip.Hand
 $Dispensados = @{}; $Tema = @{}; $ultimoHide = [datetime]::MinValue; $ultimoShow = [datetime]::MinValue
 $AlturaMax = 560
 $CorSt = @{ success='#2E9E5B'; failed='#D9534F'; running='#1A73E8'; pending='#1A73E8'; created='#1A73E8'; preparing='#1A73E8'; waiting_for_resource='#1A73E8'; scheduled='#1A73E8' }
-$CorIc = @{ fail=@('#E8531F','✖'); ok=@('#2E9E5B','✔'); run=@('#1A73E8','▶'); mr=@('#4A90E2','⇄'); review=@('#8E44AD','⇄'); chg=@('#E0A100','✎'); info=@('#3B82F6','i') }
+$CorIc = @{ fail=@('#E8531F','✖'); ok=@('#2E9E5B','✔'); merge=@('#1A73E8','➜'); run=@('#1A73E8','▶'); mr=@('#4A90E2','⇄'); review=@('#8E44AD','⇄'); chg=@('#E0A100','✎'); info=@('#3B82F6','i') }
 function Cor-Hex($h) { [Drawing.ColorTranslator]::FromHtml($h) }
 function Rect-Redondo($g, $brush, $x, $y, $w, $h, $r) {
   $gp = [Drawing.Drawing2D.GraphicsPath]::new(); $d = $r * 2
@@ -733,7 +739,7 @@ function Montar-Painel {
   $caixaBusca.BackColor = $Tema.Head
   $caixaBusca.Height = if ($q -or (Itens-Visiveis).Count -gt 4) { 34 } else { 0 }   # busca só quando a lista é grande
   $rolAntes = -$lista.AutoScrollPosition.Y
-  $ord = @{ fail = 0; chg = 0; ok = 1; review = 2; mr = 3; run = 4; info = 5 }
+  $ord = @{ fail = 0; chg = 0; merge = 1; review = 2; mr = 3; run = 4; info = 5 }
   $itens = @($Sh.Painel | Where-Object { $_ -and $Dispensados[$_.Key] -ne $_.Estado } | Where-Object { $AbaSel -eq 'todos' -or [string]$_.Proj -eq $AbaSel } | Where-Object { -not $q -or ("$($_.T) $($_.Sub)" -like "*$q*") } | Sort-Object { $ord[$_.Ic] })
   if ($AbaSel -eq 'todos' -and @(Dados-Abas).Count -gt 2) {   # vários projetos: cada linha diz o seu (se o título já não diz)
     $itens = @($itens | ForEach-Object {

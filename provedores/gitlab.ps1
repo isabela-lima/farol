@@ -50,7 +50,7 @@ function P-PRsMeus { Api '/merge_requests?scope=created_by_me&state=opened&per_p
 function P-PRMesclado($proj, $num) { (Api "/projects/$proj/merge_requests/$num").state -eq 'merged' }
 function P-MescladosDesde($desde) {
   Api "/merge_requests?scope=created_by_me&state=merged&updated_after=$desde&per_page=50" | ForEach-Object {
-    [pscustomobject]@{ Proj = $_.project_id; Destino = $_.target_branch; Shas = @($_.merge_commit_sha, $_.squash_commit_sha, $_.sha) | Where-Object { $_ } }
+    [pscustomobject]@{ Proj = $_.project_id; Num = $_.iid; Titulo = $_.title; Url = $_.web_url; Destino = $_.target_branch; Shas = @($_.merge_commit_sha, $_.squash_commit_sha, $_.sha) | Where-Object { $_ } }
   }
 }
 function P-UltimoComentario($pr) {
